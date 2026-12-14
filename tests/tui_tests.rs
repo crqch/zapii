@@ -2,12 +2,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
+use zapii::api::models::SemesterRef;
 use zapii::api::parsers::{
     news::parse_news_html, profile::parse_profile_html, prototype::parse_prototype_html,
 };
 use zapii::config::Config;
 use zapii::i18n::{I18n, Locale};
-use zapii::tui::app::{AppState, Mode, SideEffect, Tab};
+use zapii::tui::app::{AppState, Mode, SideEffect, Tab, TimetableSource};
 use zapii::tui::draw;
 use zapii::tui::input::handle_key_event;
 
@@ -71,6 +72,26 @@ fn vim_counts_chords_and_commands_work() {
     assert_eq!(state.mode, Mode::Normal);
     assert_eq!(state.i18n.locale(), Locale::Pl);
 
+    // `6gt` jumps to StudyPlan tab, `m` cycles plan, `s` cycles scope.
+    handle_key_event(&mut state, key(KeyCode::Char('6')));
+    handle_key_event(&mut state, key(KeyCode::Char('g')));
+    handle_key_event(&mut state, key(KeyCode::Char('t')));
+    assert_eq!(state.tab, Tab::StudyPlan);
+    let initial_plan = state.study_evaluation.plan_id;
+    handle_key_event(&mut state, key(KeyCode::Char('m')));
+    assert_ne!(state.study_evaluation.plan_id, initial_plan);
+    let initial_scope = state.study_scope;
+    handle_key_event(&mut state, key(KeyCode::Char('s')));
+    assert_ne!(state.study_scope, initial_scope);
+
+    // `:plan inf-mgr-2024` sets explicit plan.
+    handle_key_event(&mut state, key(KeyCode::Char(':')));
+    for ch in "plan inf-mgr-2024".chars() {
+        handle_key_event(&mut state, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut state, key(KeyCode::Enter));
+    assert_eq!(state.study_evaluation.plan_id.as_str(), "inf-mgr-2024");
+
     // Ctrl+c quits cleanly.
     let eff = handle_key_event(&mut state, ctrl('c'));
     assert!(state.should_quit);
@@ -91,7 +112,14 @@ fn renders_all_tabs_and_modals_in_en_and_pl_without_panicking() {
                 terminal.draw(|f| draw(&mut state, f)).unwrap();
             }
 
-            for mode in [Mode::Help, Mode::Filter, Mode::Priority, Mode::Login] {
+            for mode in [
+                Mode::Help,
+                Mode::Filter,
+                Mode::Priority,
+                Mode::Login,
+                Mode::AddCredit,
+                Mode::SemesterSelect,
+            ] {
                 state.mode = mode;
                 terminal.draw(|f| draw(&mut state, f)).unwrap();
             }
@@ -107,4 +135,49 @@ fn renders_all_tabs_and_modals_in_en_and_pl_without_panicking() {
     let text: String = buf.content().iter().map(|c| c.symbol()).collect();
     assert!(text.contains("Plan zajęć"));
     assert!(text.contains("Przedmioty"));
+}
+
+#[test]
+fn semester_selector_modal_and_cycling_work_on_timetable_tab() {
+    let mut state = seeded_state(Locale::En);
+    state.tab = Tab::Timetable;
+    state.available_semesters = vec![
+        SemesterRef {
+            id: 354,
+            name: "2025/26 zimowy".into(),
+        },
+        SemesterRef {
+            id: 349,
+            name: "2022/23 letni".into(),
+        },
+    ];
+
+    // Pressing `s` on Timetable opens the semester selector modal.
+    handle_key_event(&mut state, key(KeyCode::Char('s')));
+    assert_eq!(state.mode, Mode::SemesterSelect);
+
+    // Typing "349" filters to matching semester or custom ID and Enter emits FetchTimetable(Some(349)).
+    for ch in "349".chars() {
+        handle_key_event(&mut state, key(KeyCode::Char(ch)));
+    }
+    let effects = handle_key_event(&mut state, key(KeyCode::Enter));
+    assert_eq!(state.mode, Mode::Normal);
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, SideEffect::FetchTimetable(Some(349)))));
+    assert!(matches!(
+        state.timetable_source,
+        TimetableSource::Semester { id: Some(349), .. }
+    ));
+
+    // `[` moves toward newer/prototype, `]` moves toward older semesters.
+    let next_eff = handle_key_event(&mut state, key(KeyCode::Char('[')));
+    assert!(next_eff
+        .iter()
+        .any(|e| matches!(e, SideEffect::FetchTimetable(Some(354)))));
+
+    let prev_eff = handle_key_event(&mut state, key(KeyCode::Char(']')));
+    assert!(prev_eff
+        .iter()
+        .any(|e| matches!(e, SideEffect::FetchTimetable(Some(349)))));
 }
