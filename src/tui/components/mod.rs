@@ -1,11 +1,11 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
 use crate::config::keymap::format_sequence;
-use crate::tui::app::{AppState, Mode, Tab};
+use crate::tui::app::{AppState, Mode, SemesterOption, Tab, TimetableSource};
 
 pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
@@ -539,4 +539,193 @@ pub fn render_login_modal(state: &AppState, frame: &mut Frame) {
         .style(Style::default().bg(state.theme.panel_bg).fg(state.theme.fg));
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+pub fn render_add_credit_modal(state: &AppState, frame: &mut Frame) {
+    let area = centered_rect(64, 42, frame.area());
+    frame.render_widget(Clear, area);
+
+    let m = &state.add_credit_modal;
+    let f_style = |idx: usize| {
+        if m.active_field == idx {
+            Style::default()
+                .fg(state.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(state.theme.fg)
+        }
+    };
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{:<14}: ", state.i18n.t("study.modal_preset")),
+                f_style(0),
+            ),
+            Span::styled(format!("< {} >", m.preset_label(&state.i18n)), f_style(0)),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{:<14}: ", state.i18n.t("study.modal_credit_title")),
+                f_style(1),
+            ),
+            Span::raw(&m.title),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{:<14}: ", state.i18n.t("study.modal_ects")),
+                f_style(2),
+            ),
+            Span::raw(&m.ects_buf),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{:<14}: ", state.i18n.t("study.modal_category")),
+                f_style(3),
+            ),
+            Span::styled(format!("< {} >", m.current_category()), f_style(3)),
+        ]),
+        Line::raw(""),
+        Line::styled(
+            state.i18n.t("common.confirm_hint"),
+            Style::default().fg(state.theme.muted),
+        ),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(state.theme.border_focused))
+        .title(format!(" {} ", state.i18n.t("study.modal_title")))
+        .style(Style::default().bg(state.theme.panel_bg).fg(state.theme.fg));
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+pub fn render_semester_select_modal(state: &AppState, frame: &mut Frame) {
+    let area = centered_rect(64, 66, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(state.theme.border_focused))
+        .title(format!(
+            " {} ",
+            state.i18n.t("timetable.select_semester_title")
+        ))
+        .style(Style::default().bg(state.theme.panel_bg).fg(state.theme.fg));
+
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let input_line = Line::from(vec![
+        Span::styled(
+            state.i18n.t("timetable.select_semester_prompt"),
+            Style::default()
+                .fg(state.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(&state.semester_selector.query),
+        Span::styled("_", Style::default().fg(state.theme.accent)),
+    ]);
+    let input_box = Paragraph::new(input_line).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(state.theme.border)),
+    );
+    frame.render_widget(input_box, chunks[0]);
+
+    let options = state.filtered_semester_options();
+    let list_items: Vec<ListItem> = options
+        .iter()
+        .map(|opt| {
+            let is_active = match (&state.timetable_source, opt) {
+                (TimetableSource::Prototype, SemesterOption::Prototype) => true,
+                (
+                    TimetableSource::Semester { id: None, .. },
+                    SemesterOption::CurrentSemester(_),
+                ) => true,
+                (
+                    TimetableSource::Semester { id: Some(a), .. },
+                    SemesterOption::PastSemester { id: b, .. },
+                ) => a == b,
+                _ => false,
+            };
+            let marker = if is_active { "* " } else { "  " };
+            let text = match opt {
+                SemesterOption::Prototype => {
+                    format!("{marker}{}", state.i18n.t("timetable.prototype_mode"))
+                }
+                SemesterOption::CurrentSemester(name_opt) => {
+                    let suffix = name_opt
+                        .as_deref()
+                        .map(|s| format!(" ({s})"))
+                        .unwrap_or_default();
+                    format!(
+                        "{marker}{}{suffix}",
+                        state.i18n.t("timetable.current_semester_option")
+                    )
+                }
+                SemesterOption::PastSemester {
+                    id,
+                    name,
+                    cached_ects,
+                    cached_courses,
+                } => {
+                    let meta = match (cached_ects, cached_courses) {
+                        (Some(e), Some(c)) => format!(" · {e} ECTS ({c})"),
+                        (None, Some(c)) if *c > 0 => format!(" · {c}"),
+                        _ => String::new(),
+                    };
+                    format!("{marker}#{id:<4} {name}{meta}")
+                }
+                SemesterOption::CustomId(id) => {
+                    format!(
+                        "{marker}{}",
+                        state.i18n.tf(
+                            "timetable.custom_semester_option",
+                            &[("id", &id.to_string())]
+                        )
+                    )
+                }
+            };
+            let style = if is_active {
+                Style::default()
+                    .fg(state.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(state.theme.fg)
+            };
+            ListItem::new(text).style(style)
+        })
+        .collect();
+
+    let mut list_state = ListState::default();
+    if !options.is_empty() {
+        list_state.select(Some(state.semester_selector.cursor.min(options.len() - 1)));
+    }
+
+    let list = List::new(list_items)
+        .highlight_style(
+            Style::default()
+                .bg(state.theme.selection_bg)
+                .fg(state.theme.selection_fg)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol(state.icons.arrow_right);
+    frame.render_stateful_widget(list, chunks[1], &mut list_state);
+
+    let hints = Paragraph::new(Line::styled(
+        state.i18n.t("timetable.select_semester_hints"),
+        Style::default().fg(state.theme.muted),
+    ));
+    frame.render_widget(hints, chunks[2]);
 }

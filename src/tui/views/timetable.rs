@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::api::models::GroupJson;
-use crate::tui::app::AppState;
+use crate::tui::app::{AppState, TimetableSource};
 
 pub fn render_timetable(state: &AppState, frame: &mut Frame, area: Rect) {
     let outer = Layout::default()
@@ -27,22 +27,66 @@ pub fn render_timetable(state: &AppState, frame: &mut Frame, area: Rect) {
         .map(|a| a.group_id)
         .collect();
 
-    let mode_label = if state.timetable_prototype_mode {
-        state.i18n.t_owned("timetable.prototype_mode")
-    } else {
-        let sem_name = state
-            .profile
-            .as_ref()
-            .and_then(|p| p.current_semester.as_deref())
-            .unwrap_or("-");
-        state
-            .i18n
-            .tf("timetable.semester_mode", &[("name", sem_name)])
+    let mode_label = match &state.timetable_source {
+        TimetableSource::Prototype => state.i18n.t_owned("timetable.prototype_mode"),
+        TimetableSource::Semester { name, .. } => {
+            state.i18n.tf("timetable.semester_mode", &[("name", name)])
+        }
+    };
+
+    let ects_span = match &state.timetable_source {
+        TimetableSource::Prototype => Span::styled(
+            state.i18n.tf(
+                "study.current_sem_ects",
+                &[
+                    (
+                        "enrolled",
+                        &state
+                            .study_evaluation
+                            .current_semester
+                            .enrolled_ects
+                            .to_string(),
+                    ),
+                    (
+                        "planned",
+                        &(state.study_evaluation.current_semester.enqueued_ects
+                            + state.study_evaluation.current_semester.pinned_ects
+                            + state.study_evaluation.current_semester.staged_ects)
+                            .to_string(),
+                    ),
+                    (
+                        "limit",
+                        &state.study_evaluation.current_semester.limit.to_string(),
+                    ),
+                ],
+            ),
+            Style::default().fg(
+                if state.study_evaluation.current_semester.total_planned_ects
+                    > state.study_evaluation.current_semester.limit
+                {
+                    state.theme.error
+                } else {
+                    state.theme.accent
+                },
+            ),
+        ),
+        TimetableSource::Semester { .. } => {
+            let ects_txt = state
+                .viewed_semester_total_ects
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            Span::styled(
+                state
+                    .i18n
+                    .tf("timetable.semester_ects_only", &[("ects", &ects_txt)]),
+                Style::default().fg(state.theme.accent),
+            )
+        }
     };
 
     let legend = Line::from(vec![
         Span::styled(
-            format!(" [{mode_label}] "),
+            format!(" [▾ {mode_label}] "),
             Style::default()
                 .fg(state.theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -87,11 +131,17 @@ pub fn render_timetable(state: &AppState, frame: &mut Frame, area: Rect) {
             ),
             Style::default().fg(state.theme.conflict),
         ),
+        Span::raw(" | "),
+        ects_span,
     ]);
     let top_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(state.theme.border))
-        .title(format!(" {} ", state.i18n.t("timetable.header")));
+        .title(format!(
+            " {} ({}) ",
+            state.i18n.t("timetable.header"),
+            state.i18n.t("timetable.selector_hint")
+        ));
     frame.render_widget(Paragraph::new(legend).block(top_block), outer[0]);
 
     if groups.is_empty() {

@@ -7,7 +7,7 @@ use nucleo_matcher::{Config as MatcherConfig, Matcher};
 
 use crate::api::models::{
     CourseDetail, CourseListItem, FilterData, GroupJson, GroupRoster, NewsItem, Notification,
-    PrototypeAction, StudentProfile,
+    PrototypeAction, SemesterRef, StudentProfile,
 };
 use crate::auth::store::PersistedSession;
 use crate::config::keymap::{Action, KeyCombo, Keymap};
@@ -16,7 +16,14 @@ use crate::config::{AuthMethod, Config, DefaultTab};
 use crate::i18n::{I18n, Locale};
 use crate::queue::model::ValidationReport;
 use crate::queue::validator::validate_queue;
-use crate::storage::db::{ActionLogEntry, ActionType, QueuedActionRecord};
+use crate::storage::db::{
+    ActionLogEntry, ActionType, CourseOverrideRecord, ManualCreditRecord, NewManualCredit,
+    QueuedActionRecord, SemesterHistoryRecord,
+};
+use crate::study::{
+    evaluate_study_plan, parse_manual_category, EvaluationScope, StudyEvaluation, StudyInputs,
+    StudyPlanId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -25,16 +32,18 @@ pub enum Tab {
     Queue,
     Profile,
     Inbox,
+    StudyPlan,
 }
 
 impl Tab {
-    pub fn all() -> [Tab; 5] {
+    pub fn all() -> [Tab; 6] {
         [
             Tab::Timetable,
             Tab::Courses,
             Tab::Queue,
             Tab::Profile,
             Tab::Inbox,
+            Tab::StudyPlan,
         ]
     }
 
@@ -45,6 +54,7 @@ impl Tab {
             DefaultTab::Queue => Self::Queue,
             DefaultTab::Profile => Self::Profile,
             DefaultTab::Inbox => Self::Inbox,
+            DefaultTab::StudyPlan => Self::StudyPlan,
         }
     }
 
@@ -55,6 +65,7 @@ impl Tab {
             3 => Some(Self::Queue),
             4 => Some(Self::Profile),
             5 => Some(Self::Inbox),
+            6 => Some(Self::StudyPlan),
             _ => None,
         }
     }
@@ -66,6 +77,7 @@ impl Tab {
             Self::Queue => 2,
             Self::Profile => 3,
             Self::Inbox => 4,
+            Self::StudyPlan => 5,
         }
     }
 
@@ -86,6 +98,7 @@ impl Tab {
             Self::Queue => i18n.t_owned("tabs.queue"),
             Self::Profile => i18n.t_owned("tabs.profile"),
             Self::Inbox => i18n.t_owned("tabs.inbox"),
+            Self::StudyPlan => i18n.t_owned("tabs.study_plan"),
         }
     }
 }
@@ -101,6 +114,8 @@ pub enum Mode {
     Login,
     Priority,
     Roster,
+    AddCredit,
+    SemesterSelect,
 }
 
 impl Mode {
@@ -115,7 +130,153 @@ impl Mode {
             Self::Login => i18n.t_owned("modes.login"),
             Self::Priority => i18n.t_owned("modes.priority"),
             Self::Roster => i18n.t_owned("modes.roster"),
+            Self::AddCredit => i18n.t_owned("modes.add_credit"),
+            Self::SemesterSelect => i18n.t_owned("modes.semester_select"),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimetableSource {
+    Prototype,
+    Semester { id: Option<i64>, name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemesterOption {
+    Prototype,
+    CurrentSemester(Option<String>),
+    PastSemester {
+        id: i64,
+        name: String,
+        cached_ects: Option<i32>,
+        cached_courses: Option<usize>,
+    },
+    CustomId(i64),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SemesterSelectorState {
+    pub query: String,
+    pub cursor: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudyPlanFocus {
+    Requirements,
+    Courses,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddCreditModalState {
+    pub preset_idx: usize,
+    pub title: String,
+    pub ects_buf: String,
+    pub category_idx: usize,
+    pub active_field: usize,
+}
+
+impl AddCreditModalState {
+    pub const CATEGORIES: [&'static str; 18] = [
+        "internship",
+        "language",
+        "hs",
+        "thesis",
+        "project",
+        "team-project",
+        "team-work",
+        "i1",
+        "iinz",
+        "i2",
+        "k1",
+        "kinz",
+        "k2",
+        "ps",
+        "s",
+        "o1",
+        "o2",
+        "publication",
+    ];
+
+    pub fn new(i18n: &I18n) -> Self {
+        let mut s = Self {
+            preset_idx: 0,
+            title: String::new(),
+            ects_buf: "4".to_string(),
+            category_idx: 0,
+            active_field: 0,
+        };
+        s.apply_preset(0, i18n);
+        s
+    }
+
+    pub fn preset_label(&self, i18n: &I18n) -> String {
+        let key = match self.preset_idx % 6 {
+            0 => "study.preset_internship",
+            1 => "study.preset_english",
+            2 => "study.preset_hs",
+            3 => "study.preset_thesis_10",
+            4 => "study.preset_thesis_20",
+            _ => "study.preset_custom",
+        };
+        i18n.t_owned(key)
+    }
+
+    pub fn current_category(&self) -> &'static str {
+        Self::CATEGORIES[self.category_idx % Self::CATEGORIES.len()]
+    }
+
+    pub fn apply_preset(&mut self, idx: usize, i18n: &I18n) {
+        self.preset_idx = idx % 6;
+        match self.preset_idx {
+            0 => {
+                self.title = i18n.t_owned("study.req_internship");
+                self.ects_buf = "4".to_string();
+                self.category_idx = 0;
+            }
+            1 => {
+                self.title = i18n.t_owned("study.req_language_b2");
+                self.ects_buf = "12".to_string();
+                self.category_idx = 1;
+            }
+            2 => {
+                self.title = i18n.t_owned("study.req_hs");
+                self.ects_buf = "5".to_string();
+                self.category_idx = 2;
+            }
+            3 => {
+                self.title = i18n.t_owned("study.req_diploma");
+                self.ects_buf = "10".to_string();
+                self.category_idx = 3;
+            }
+            4 => {
+                self.title = i18n.t_owned("study.req_diploma");
+                self.ects_buf = "20".to_string();
+                self.category_idx = 3;
+            }
+            _ => {
+                self.title.clear();
+                self.ects_buf = "5".to_string();
+            }
+        }
+    }
+
+    pub fn cycle_preset(&mut self, forward: bool, i18n: &I18n) {
+        let next = if forward {
+            (self.preset_idx + 1) % 6
+        } else {
+            (self.preset_idx + 5) % 6
+        };
+        self.apply_preset(next, i18n);
+    }
+
+    pub fn cycle_category(&mut self, forward: bool) {
+        let len = Self::CATEGORIES.len();
+        self.category_idx = if forward {
+            (self.category_idx + 1) % len
+        } else {
+            (self.category_idx + len - 1) % len
+        };
     }
 }
 
@@ -251,6 +412,19 @@ pub enum SideEffect {
     ExportIcs(PathBuf),
     ExportCsv(PathBuf),
     ReloadConfig,
+    SyncStudyHistory {
+        all_semesters: bool,
+        force: bool,
+    },
+    SaveStudyPlanOverride(Option<StudyPlanId>),
+    SaveStudyScope(EvaluationScope),
+    AddManualCredit(NewManualCredit),
+    DeleteManualCredit(i64),
+    ToggleCourseExcluded {
+        slug: String,
+        excluded: bool,
+    },
+    FetchMissingActiveDetails(Vec<String>),
     Quit,
 }
 
@@ -310,6 +484,11 @@ pub struct AppState {
 
     // Cursors & view state
     pub timetable_prototype_mode: bool,
+    pub timetable_source: TimetableSource,
+    pub available_semesters: Vec<SemesterRef>,
+    pub viewed_semester_groups: Vec<GroupJson>,
+    pub viewed_semester_total_ects: Option<i32>,
+    pub semester_selector: SemesterSelectorState,
     pub timetable_cursor: usize,
     pub courses_focus: CoursesFocus,
     pub course_cursor: usize,
@@ -327,8 +506,20 @@ pub struct AppState {
     pub priority_target: Option<PriorityTarget>,
     pub priority_buf: String,
     pub login_modal: LoginModalState,
+    pub add_credit_modal: AddCreditModalState,
     pub toast: Option<Toast>,
     pub last_viewport_height: usize,
+
+    // Study plan & ECTS tracking
+    pub semester_history: Vec<SemesterHistoryRecord>,
+    pub manual_credits: Vec<ManualCreditRecord>,
+    pub course_overrides: HashMap<String, CourseOverrideRecord>,
+    pub study_plan_override: Option<StudyPlanId>,
+    pub study_scope: EvaluationScope,
+    pub study_evaluation: StudyEvaluation,
+    pub study_focus: StudyPlanFocus,
+    pub study_req_cursor: usize,
+    pub study_course_cursor: usize,
 }
 
 impl AppState {
@@ -338,6 +529,17 @@ impl AppState {
         let keymap = config.build_keymap();
         let tab = Tab::from_default(config.general.default_tab);
         let login_modal = LoginModalState::new(config.auth.method, config.auth.auto_relogin);
+        let add_credit_modal = AddCreditModalState::new(&i18n);
+        let study_plan_override = if config.study.plan.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            StudyPlanId::parse(&config.study.plan)
+        };
+        let study_scope = if config.study.include_planned {
+            EvaluationScope::WithPlanned
+        } else {
+            EvaluationScope::WithEnrolled
+        };
         let now_utc = Utc::now();
 
         Self {
@@ -384,6 +586,11 @@ impl AppState {
                 warnings: Vec::new(),
             },
             timetable_prototype_mode: true,
+            timetable_source: TimetableSource::Prototype,
+            available_semesters: Vec::new(),
+            viewed_semester_groups: Vec::new(),
+            viewed_semester_total_ects: None,
+            semester_selector: SemesterSelectorState::default(),
             timetable_cursor: 0,
             courses_focus: CoursesFocus::CourseList,
             course_cursor: 0,
@@ -401,8 +608,18 @@ impl AppState {
             priority_target: None,
             priority_buf: String::new(),
             login_modal,
+            add_credit_modal,
             toast: None,
             last_viewport_height: 20,
+            semester_history: Vec::new(),
+            manual_credits: Vec::new(),
+            course_overrides: HashMap::new(),
+            study_plan_override,
+            study_scope,
+            study_evaluation: StudyEvaluation::default(),
+            study_focus: StudyPlanFocus::Requirements,
+            study_req_cursor: 0,
+            study_course_cursor: 0,
         }
     }
 
@@ -429,6 +646,33 @@ impl AppState {
             self.session.as_ref(),
             self.server_now_utc(),
         );
+        self.recompute_study_evaluation();
+    }
+
+    pub fn recompute_study_evaluation(&mut self) {
+        self.study_evaluation = evaluate_study_plan(&StudyInputs {
+            plan_override: self.study_plan_override,
+            scope: self.study_scope,
+            az_exemptions: self.config.study.az_exemptions,
+            now_utc: self.server_now_utc(),
+            profile: self.profile.as_ref(),
+            courses_catalog: &self.courses,
+            filters: &self.filters,
+            groups_by_id: &self.groups_by_id,
+            queued_actions: &self.queued_actions,
+            course_details: &self.course_details_by_slug,
+            semester_history: &self.semester_history,
+            manual_credits: &self.manual_credits,
+            overrides: &self.course_overrides,
+        });
+        let req_len = self.study_evaluation.requirements.len();
+        if self.study_req_cursor >= req_len {
+            self.study_req_cursor = req_len.saturating_sub(1);
+        }
+        let c_len = self.study_evaluation.courses.len();
+        if self.study_course_cursor >= c_len {
+            self.study_course_cursor = c_len.saturating_sub(1);
+        }
     }
 
     pub fn recompute_course_filter(&mut self) {
@@ -526,17 +770,23 @@ impl AppState {
     }
 
     pub fn visible_timetable_groups(&self) -> Vec<&GroupJson> {
-        let mut armed_ids: HashSet<i64> = HashSet::new();
-        for a in &self.queued_actions {
-            if a.status.is_pending() {
-                armed_ids.insert(a.group_id);
+        let mut list: Vec<&GroupJson> = match &self.timetable_source {
+            TimetableSource::Prototype => {
+                let mut armed_ids: HashSet<i64> = HashSet::new();
+                for a in &self.queued_actions {
+                    if a.status.is_pending() {
+                        armed_ids.insert(a.group_id);
+                    }
+                }
+                self.groups_by_id
+                    .values()
+                    .filter(|g| {
+                        g.is_enrolled || g.is_enqueued || g.is_pinned || armed_ids.contains(&g.id)
+                    })
+                    .collect()
             }
-        }
-        let mut list: Vec<&GroupJson> = self
-            .groups_by_id
-            .values()
-            .filter(|g| g.is_enrolled || g.is_enqueued || g.is_pinned || armed_ids.contains(&g.id))
-            .collect();
+            TimetableSource::Semester { .. } => self.viewed_semester_groups.iter().collect(),
+        };
         list.sort_by_key(|g| {
             let day = g.term.first().map(|t| t.day_of_week).unwrap_or(9);
             let start = g
@@ -547,6 +797,129 @@ impl AppState {
             (day, start.to_string(), g.id)
         });
         list
+    }
+
+    pub fn filtered_semester_options(&self) -> Vec<SemesterOption> {
+        let q_raw = self.semester_selector.query.trim();
+        let q = crate::study::classifier::normalize_polish(q_raw);
+        let mut out = Vec::new();
+
+        if q.is_empty() || "prototype".contains(&q) || "prototyp".contains(&q) {
+            out.push(SemesterOption::Prototype);
+        }
+
+        let cur_sem = self
+            .profile
+            .as_ref()
+            .and_then(|p| p.current_semester.clone());
+        let cur_matches = q.is_empty()
+            || "current".contains(&q)
+            || "biezacy".contains(&q)
+            || "aktualny".contains(&q)
+            || cur_sem
+                .as_deref()
+                .map(|s| crate::study::classifier::normalize_polish(s).contains(&q))
+                .unwrap_or(false);
+        if cur_matches {
+            out.push(SemesterOption::CurrentSemester(cur_sem));
+        }
+
+        let mut listed_ids = HashSet::new();
+        for s in &self.available_semesters {
+            let id_str = s.id.to_string();
+            let name_norm = crate::study::classifier::normalize_polish(&s.name);
+            if q.is_empty() || name_norm.contains(&q) || id_str.contains(&q) {
+                let hist = self.semester_history.iter().find(|h| h.semester_id == s.id);
+                let cached_ects = hist.and_then(|h| {
+                    h.total_ects.or_else(|| {
+                        let any_pts = h.courses.iter().any(|c| c.points.is_some());
+                        any_pts.then(|| h.courses.iter().filter_map(|c| c.points).sum())
+                    })
+                });
+                let cached_courses = hist.map(|h| h.courses.len());
+                listed_ids.insert(s.id);
+                out.push(SemesterOption::PastSemester {
+                    id: s.id,
+                    name: s.name.clone(),
+                    cached_ects,
+                    cached_courses,
+                });
+            }
+        }
+
+        if let Ok(custom_id) = q_raw.parse::<i64>() {
+            if custom_id > 0 && !listed_ids.contains(&custom_id) {
+                out.push(SemesterOption::CustomId(custom_id));
+            }
+        }
+
+        out
+    }
+
+    pub fn open_semester_selector(&mut self) {
+        self.return_mode = self.mode;
+        self.semester_selector.query.clear();
+        let options = self.filtered_semester_options();
+        let initial_idx = match &self.timetable_source {
+            TimetableSource::Prototype => 0,
+            TimetableSource::Semester { id: Some(id), .. } => options
+                .iter()
+                .position(
+                    |opt| matches!(opt, SemesterOption::PastSemester { id: oid, .. } if oid == id),
+                )
+                .unwrap_or(0),
+            TimetableSource::Semester { id: None, .. } => options
+                .iter()
+                .position(|opt| matches!(opt, SemesterOption::CurrentSemester(_)))
+                .unwrap_or(0),
+        };
+        self.semester_selector.cursor = initial_idx;
+        self.mode = Mode::SemesterSelect;
+    }
+
+    pub fn cycle_timetable_semester(&mut self, forward: bool) -> Vec<SideEffect> {
+        if self.available_semesters.is_empty() {
+            if matches!(self.timetable_source, TimetableSource::Prototype) {
+                self.timetable_prototype_mode = false;
+                self.timetable_cursor = 0;
+                return vec![SideEffect::FetchTimetable(None)];
+            }
+            self.timetable_prototype_mode = true;
+            self.timetable_source = TimetableSource::Prototype;
+            self.timetable_cursor = 0;
+            return Vec::new();
+        }
+
+        let total = 1 + self.available_semesters.len();
+        let current_idx = match &self.timetable_source {
+            TimetableSource::Prototype => 0,
+            TimetableSource::Semester { id: Some(id), .. } => self
+                .available_semesters
+                .iter()
+                .position(|s| s.id == *id)
+                .map(|p| p + 1)
+                .unwrap_or(0),
+            TimetableSource::Semester { id: None, .. } => 1,
+        };
+        let next_idx = if forward {
+            (current_idx + 1) % total
+        } else {
+            (current_idx + total - 1) % total
+        };
+        self.timetable_cursor = 0;
+        if next_idx == 0 {
+            self.timetable_prototype_mode = true;
+            self.timetable_source = TimetableSource::Prototype;
+            Vec::new()
+        } else {
+            let sem = self.available_semesters[next_idx - 1].clone();
+            self.timetable_prototype_mode = false;
+            self.timetable_source = TimetableSource::Semester {
+                id: Some(sem.id),
+                name: sem.name,
+            };
+            vec![SideEffect::FetchTimetable(Some(sem.id))]
+        }
     }
 
     pub fn selected_course(&self) -> Option<&CourseListItem> {
@@ -598,7 +971,7 @@ impl AppState {
                 .as_ref()
                 .and_then(|p| p.group_opening_times.get(self.profile_cursor))
                 .map(|g| g.group_id),
-            Tab::Inbox => None,
+            Tab::Inbox | Tab::StudyPlan => None,
         }
     }
 
@@ -719,9 +1092,11 @@ impl AppState {
             Action::Tab3 => self.tab = Tab::Queue,
             Action::Tab4 => self.tab = Tab::Profile,
             Action::Tab5 => self.tab = Tab::Inbox,
+            Action::Tab6 => self.tab = Tab::StudyPlan,
             Action::PaneLeft | Action::CursorLeft => match self.tab {
                 Tab::Courses => self.courses_focus = CoursesFocus::CourseList,
                 Tab::Inbox => self.inbox_focus = InboxFocus::Notifications,
+                Tab::StudyPlan => self.study_focus = StudyPlanFocus::Requirements,
                 Tab::Timetable => {
                     self.move_cursor_up(1);
                 }
@@ -737,6 +1112,7 @@ impl AppState {
                     }
                 }
                 Tab::Inbox => self.inbox_focus = InboxFocus::NewsList,
+                Tab::StudyPlan => self.study_focus = StudyPlanFocus::Courses,
                 Tab::Timetable => {
                     self.move_cursor_down(1);
                 }
@@ -880,6 +1256,22 @@ impl AppState {
                         effects.push(SideEffect::DeleteNotification(n.id.clone()));
                     }
                 }
+                Tab::StudyPlan if self.study_focus == StudyPlanFocus::Courses => {
+                    if let Some(item) = self.study_evaluation.courses.get(self.study_course_cursor)
+                    {
+                        match item.source {
+                            crate::study::CourseSource::ManualCredit(id) => {
+                                effects.push(SideEffect::DeleteManualCredit(id));
+                            }
+                            _ => {
+                                effects.push(SideEffect::ToggleCourseExcluded {
+                                    slug: item.slug.clone(),
+                                    excluded: !item.excluded,
+                                });
+                            }
+                        }
+                    }
+                }
                 _ => {
                     if let Some(gid) = self.active_group_id() {
                         effects.push(SideEffect::PrototypeAction {
@@ -998,12 +1390,53 @@ impl AppState {
             Action::Refresh => effects.push(SideEffect::SyncAll),
             Action::ToggleSemester => {
                 if self.tab == Tab::Timetable {
-                    self.timetable_prototype_mode = !self.timetable_prototype_mode;
-                    if !self.timetable_prototype_mode {
-                        effects.push(SideEffect::FetchTimetable(None));
-                    } else {
-                        effects.push(SideEffect::SyncAll);
-                    }
+                    self.open_semester_selector();
+                } else if self.tab == Tab::StudyPlan {
+                    self.study_scope = self.study_scope.next();
+                    self.recompute_study_evaluation();
+                    let label = self.i18n.t_owned(self.study_scope.i18n_key());
+                    self.set_toast(
+                        self.i18n.tf("study.scope_set_toast", &[("scope", &label)]),
+                        false,
+                    );
+                    effects.push(SideEffect::SaveStudyScope(self.study_scope));
+                }
+            }
+            Action::PrevSemester => {
+                if self.tab == Tab::Timetable {
+                    effects.extend(self.cycle_timetable_semester(false));
+                }
+            }
+            Action::NextSemester => {
+                if self.tab == Tab::Timetable {
+                    effects.extend(self.cycle_timetable_semester(true));
+                }
+            }
+            Action::CyclePlan => {
+                let next = self.study_evaluation.plan_id.next();
+                self.study_plan_override = Some(next);
+                self.recompute_study_evaluation();
+                let label = self.i18n.t_owned(next.i18n_name_key());
+                self.set_toast(
+                    self.i18n.tf("study.plan_set_toast", &[("plan", &label)]),
+                    false,
+                );
+                effects.push(SideEffect::SaveStudyPlanOverride(Some(next)));
+            }
+            Action::AddCredit => {
+                self.return_mode = self.mode;
+                self.add_credit_modal = AddCreditModalState::new(&self.i18n);
+                self.mode = Mode::AddCredit;
+            }
+            Action::SyncHistory => {
+                if self.session.is_none() {
+                    self.set_toast(self.i18n.t_owned("auth.auth_required"), true);
+                } else {
+                    self.set_toast(self.i18n.t_owned("study.sync_started"), false);
+                    effects.push(SideEffect::SyncStudyHistory {
+                        all_semesters: false,
+                        force: false,
+                    });
                 }
             }
             Action::ToggleSyllabus => {
@@ -1057,6 +1490,10 @@ impl AppState {
                 InboxFocus::Notifications => self.notifications.len(),
                 InboxFocus::NewsList => self.news.len(),
             },
+            Tab::StudyPlan => match self.study_focus {
+                StudyPlanFocus::Requirements => self.study_evaluation.requirements.len(),
+                StudyPlanFocus::Courses => self.study_evaluation.courses.len(),
+            },
         }
     }
 
@@ -1107,6 +1544,10 @@ impl AppState {
                 InboxFocus::Notifications => &mut self.notif_cursor,
                 InboxFocus::NewsList => &mut self.news_cursor,
             },
+            Tab::StudyPlan => match self.study_focus {
+                StudyPlanFocus::Requirements => &mut self.study_req_cursor,
+                StudyPlanFocus::Courses => &mut self.study_course_cursor,
+            },
         }
     }
 
@@ -1114,6 +1555,7 @@ impl AppState {
         let all = [
             "arm",
             "check",
+            "credit add ",
             "disarm",
             "enroll ",
             "export csv ",
@@ -1122,12 +1564,16 @@ impl AppState {
             "lang en",
             "lang pl",
             "login",
+            "plan ",
             "priority ",
             "quit",
             "refresh",
             "reload",
+            "scope ",
+            "semester ",
             "stage ",
             "sync",
+            "sync-history",
             "theme ",
             "unenroll ",
         ];
@@ -1165,6 +1611,140 @@ impl AppState {
                 Vec::new()
             }
             "reload" => vec![SideEffect::ReloadConfig],
+            "semester" | "sem" => {
+                let arg = parts.collect::<Vec<_>>().join(" ");
+                let arg_trim = arg.trim();
+                if arg_trim.is_empty() {
+                    self.tab = Tab::Timetable;
+                    self.open_semester_selector();
+                    Vec::new()
+                } else if arg_trim.eq_ignore_ascii_case("prototype")
+                    || arg_trim.eq_ignore_ascii_case("prototyp")
+                {
+                    self.tab = Tab::Timetable;
+                    self.timetable_prototype_mode = true;
+                    self.timetable_source = TimetableSource::Prototype;
+                    self.timetable_cursor = 0;
+                    Vec::new()
+                } else if arg_trim.eq_ignore_ascii_case("current") {
+                    self.tab = Tab::Timetable;
+                    self.timetable_prototype_mode = false;
+                    self.timetable_cursor = 0;
+                    vec![SideEffect::FetchTimetable(None)]
+                } else if let Ok(id) = arg_trim.parse::<i64>() {
+                    self.tab = Tab::Timetable;
+                    self.timetable_prototype_mode = false;
+                    self.timetable_cursor = 0;
+                    let name = self
+                        .available_semesters
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| format!("#{id}"));
+                    self.timetable_source = TimetableSource::Semester { id: Some(id), name };
+                    vec![SideEffect::FetchTimetable(Some(id))]
+                } else {
+                    let q = crate::study::classifier::normalize_polish(arg_trim);
+                    if let Some(found) = self
+                        .available_semesters
+                        .iter()
+                        .find(|s| crate::study::classifier::normalize_polish(&s.name).contains(&q))
+                        .cloned()
+                    {
+                        self.tab = Tab::Timetable;
+                        self.timetable_prototype_mode = false;
+                        self.timetable_cursor = 0;
+                        self.timetable_source = TimetableSource::Semester {
+                            id: Some(found.id),
+                            name: found.name,
+                        };
+                        vec![SideEffect::FetchTimetable(Some(found.id))]
+                    } else {
+                        self.set_toast("Usage: :semester <prototype|current|id|name>", true);
+                        Vec::new()
+                    }
+                }
+            }
+            "sync-history" => {
+                self.set_toast(self.i18n.t_owned("study.sync_started"), false);
+                vec![SideEffect::SyncStudyHistory {
+                    all_semesters: false,
+                    force: false,
+                }]
+            }
+            "plan" => {
+                if let Some(arg) = parts.next() {
+                    if arg.eq_ignore_ascii_case("auto") {
+                        self.study_plan_override = None;
+                        self.recompute_study_evaluation();
+                        let label = self
+                            .i18n
+                            .t_owned(self.study_evaluation.plan_id.i18n_name_key());
+                        self.set_toast(
+                            self.i18n.tf("study.plan_set_toast", &[("plan", &label)]),
+                            false,
+                        );
+                        vec![SideEffect::SaveStudyPlanOverride(None)]
+                    } else if let Some(pid) = StudyPlanId::parse(arg) {
+                        self.study_plan_override = Some(pid);
+                        self.recompute_study_evaluation();
+                        let label = self.i18n.t_owned(pid.i18n_name_key());
+                        self.set_toast(
+                            self.i18n.tf("study.plan_set_toast", &[("plan", &label)]),
+                            false,
+                        );
+                        vec![SideEffect::SaveStudyPlanOverride(Some(pid))]
+                    } else {
+                        self.set_toast(
+                            "Usage: :plan <auto|inf-inz-2024|inf-lic-2022|inf-inz-2019|inf-lic-2019|inf-mgr-2024>",
+                            true,
+                        );
+                        Vec::new()
+                    }
+                } else {
+                    self.tab = Tab::StudyPlan;
+                    Vec::new()
+                }
+            }
+            "scope" => {
+                if let Some(arg) = parts.next().and_then(EvaluationScope::parse) {
+                    self.study_scope = arg;
+                    self.recompute_study_evaluation();
+                    let label = self.i18n.t_owned(arg.i18n_key());
+                    self.set_toast(
+                        self.i18n.tf("study.scope_set_toast", &[("scope", &label)]),
+                        false,
+                    );
+                    vec![SideEffect::SaveStudyScope(arg)]
+                } else {
+                    self.set_toast("Usage: :scope <completed|enrolled|planned>", true);
+                    Vec::new()
+                }
+            }
+            "credit" => {
+                let sub = parts.next().unwrap_or("");
+                if sub == "add" {
+                    let cat = parts.next().unwrap_or("");
+                    let ects = parts.next().and_then(|s| s.parse::<i32>().ok());
+                    let title: String = parts.collect::<Vec<_>>().join(" ");
+                    if parse_manual_category(cat).is_some() && ects.is_some() && !title.is_empty() {
+                        vec![SideEffect::AddManualCredit(NewManualCredit {
+                            title,
+                            ects: ects.unwrap_or(0),
+                            category: cat.to_string(),
+                            tags: Vec::new(),
+                            semester: None,
+                            note: None,
+                        })]
+                    } else {
+                        self.set_toast("Usage: :credit add <category> <ects> <title...>", true);
+                        Vec::new()
+                    }
+                } else {
+                    self.set_toast("Usage: :credit add <category> <ects> <title...>", true);
+                    Vec::new()
+                }
+            }
             "arm!" => vec![SideEffect::ArmQueue],
             "enroll" => {
                 if let Some(gid) = parts.next().and_then(|s| s.parse::<i64>().ok()) {

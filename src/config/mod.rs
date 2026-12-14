@@ -82,6 +82,8 @@ pub enum DefaultTab {
     Queue,
     Profile,
     Inbox,
+    #[serde(alias = "plan", alias = "study_plan")]
+    StudyPlan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -205,6 +207,24 @@ impl Default for UiConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StudyConfig {
+    pub plan: String,
+    pub include_planned: bool,
+    pub az_exemptions: u8,
+}
+
+impl Default for StudyConfig {
+    fn default() -> Self {
+        Self {
+            plan: "auto".to_string(),
+            include_planned: true,
+            az_exemptions: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
@@ -212,6 +232,7 @@ pub struct Config {
     pub auth: AuthConfig,
     pub automation: AutomationConfig,
     pub ui: UiConfig,
+    pub study: StudyConfig,
     pub keybindings: KeybindingsConfig,
 }
 

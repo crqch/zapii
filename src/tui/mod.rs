@@ -26,23 +26,27 @@ use tokio::sync::{mpsc, watch};
 use crate::api::export::{groups_to_csv, groups_to_ics};
 use crate::api::models::{
     CourseDetail, GroupJson, GroupRoster, NewsItem, Notification, PrototypeAction,
-    PrototypeBootstrap, StudentProfile,
+    PrototypeBootstrap, StudentProfile, TimetablePage,
 };
 use crate::auth::store::PersistedSession;
 use crate::cli::commands::AppRuntime;
 use crate::config::Config;
 use crate::queue::model::QueueEvent;
 use crate::queue::StageActionParams;
-use crate::storage::db::{ActionLogEntry, QueuedActionRecord, TriggerKind};
-use crate::tui::app::{AppState, Mode, SideEffect, Tab};
+use crate::storage::db::{ActionLogEntry, QueuedActionRecord, SemesterHistoryRecord, TriggerKind};
+use crate::study::{
+    load_known_semesters, merge_known_semesters, sync_study_history, EvaluationScope, StudyPlanId,
+    SyncHistoryResult,
+};
+use crate::tui::app::{AppState, Mode, SideEffect, Tab, TimetableSource};
 use crate::tui::components::{
-    render_filter_modal, render_footer, render_header, render_help_modal, render_login_modal,
-    render_priority_modal, render_roster_modal,
+    render_add_credit_modal, render_filter_modal, render_footer, render_header, render_help_modal,
+    render_login_modal, render_priority_modal, render_roster_modal, render_semester_select_modal,
 };
 use crate::tui::input::handle_key_event;
 use crate::tui::views::{
     courses::render_courses, feed::render_inbox, profile::render_profile, queue::render_queue,
-    timetable::render_timetable,
+    study_plan::render_study_plan, timetable::render_timetable,
 };
 
 pub fn draw(state: &mut AppState, frame: &mut ratatui::Frame) {
@@ -69,6 +73,7 @@ pub fn draw(state: &mut AppState, frame: &mut ratatui::Frame) {
         Tab::Queue => render_queue(state, frame, main_chunks[1]),
         Tab::Profile => render_profile(state, frame, main_chunks[1]),
         Tab::Inbox => render_inbox(state, frame, main_chunks[1]),
+        Tab::StudyPlan => render_study_plan(state, frame, main_chunks[1]),
     }
 
     render_footer(state, frame, main_chunks[2]);
@@ -79,6 +84,8 @@ pub fn draw(state: &mut AppState, frame: &mut ratatui::Frame) {
         Mode::Priority => render_priority_modal(state, frame),
         Mode::Roster => render_roster_modal(state, frame),
         Mode::Login => render_login_modal(state, frame),
+        Mode::AddCredit => render_add_credit_modal(state, frame),
+        Mode::SemesterSelect => render_semester_select_modal(state, frame),
         _ => {}
     }
 }
@@ -87,10 +94,17 @@ enum AsyncMsg {
     SyncFinished {
         proto: Result<PrototypeBootstrap, String>,
         profile: Option<StudentProfile>,
+        timetable: Option<Box<TimetablePage>>,
         notifications: Option<Vec<Notification>>,
         news: Option<Vec<NewsItem>>,
         clock_offset_ms: i64,
     },
+    StudyHistorySynced {
+        result: Result<SyncHistoryResult, String>,
+        history: Vec<SemesterHistoryRecord>,
+        details: std::collections::HashMap<String, CourseDetail>,
+    },
+    DetailsBatchLoaded(Vec<CourseDetail>),
     CourseGroups {
         course_id: i64,
         result: Result<Vec<GroupJson>, String>,
@@ -100,7 +114,10 @@ enum AsyncMsg {
         result: Result<CourseDetail, String>,
     },
     GroupRoster(Result<GroupRoster, String>),
-    TimetableGroups(Result<Vec<GroupJson>, String>),
+    TimetablePageLoaded {
+        requested_id: Option<i64>,
+        result: Result<Box<TimetablePage>, String>,
+    },
     PollUpdated(Vec<GroupJson>),
     ActionDone {
         message: String,
@@ -175,6 +192,27 @@ async fn run_tui_loop(
     }
     if let Ok(Some(prof)) = rt.db.load_profile_cache() {
         state.profile = Some(prof);
+    }
+    if let Ok(details) = rt.db.load_all_course_details() {
+        state.course_details_by_slug = details;
+    }
+    if let Ok(hist) = rt.db.load_semester_history() {
+        state.semester_history = hist;
+    }
+    state.available_semesters = load_known_semesters(&rt.db);
+    if let Ok(credits) = rt.db.list_manual_credits() {
+        state.manual_credits = credits;
+    }
+    if let Ok(ov) = rt.db.list_course_overrides() {
+        state.course_overrides = ov;
+    }
+    if let Ok(Some(p)) = rt.db.get_kv("study_plan_id") {
+        state.study_plan_override = StudyPlanId::parse(&p);
+    }
+    if let Ok(Some(s)) = rt.db.get_kv("study_scope") {
+        if let Some(sc) = EvaluationScope::parse(&s) {
+            state.study_scope = sc;
+        }
     }
     state.queue_armed = rt.queue.is_armed();
     state.queued_actions = rt.queue.list_actions().unwrap_or_default();
@@ -259,7 +297,10 @@ async fn run_tui_loop(
                 }
             }
             Some(msg) = rx.recv() => {
-                handle_async_msg(&mut state, &rt, msg);
+                let followups = handle_async_msg(&mut state, &rt, msg);
+                for eff in followups {
+                    spawn_side_effect(eff, rt.clone(), &mut state, tx.clone());
+                }
             }
         }
     }
@@ -268,11 +309,13 @@ async fn run_tui_loop(
     Ok(())
 }
 
-fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) {
+fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) -> Vec<SideEffect> {
+    let mut followups = Vec::new();
     match msg {
         AsyncMsg::SyncFinished {
             proto,
             profile,
+            timetable,
             notifications,
             news,
             clock_offset_ms,
@@ -293,15 +336,126 @@ fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) {
                     state.set_toast(err, true);
                 }
             }
-            if let Some(prof) = profile {
+            if let Some(mut prof) = profile {
+                if let Some(ref tt) = timetable {
+                    if prof.current_semester_ects.is_none() {
+                        prof.current_semester_ects = tt.total_ects;
+                    }
+                }
                 let _ = rt.db.save_profile_cache(&prof);
                 state.profile = Some(prof);
+            }
+            if let Some(tt) = timetable {
+                let sem_name = tt
+                    .current_semester
+                    .clone()
+                    .or_else(|| {
+                        state
+                            .profile
+                            .as_ref()
+                            .and_then(|p| p.current_semester.clone())
+                    })
+                    .unwrap_or_else(|| "Current".to_string());
+                let matched_id = tt
+                    .semesters
+                    .iter()
+                    .find(|s| {
+                        crate::study::classifier::normalize_polish(&s.name)
+                            == crate::study::classifier::normalize_polish(&sem_name)
+                    })
+                    .map(|s| s.id)
+                    .unwrap_or(0);
+                state.available_semesters = merge_known_semesters(&rt.db, &tt.semesters);
+                let rec = SemesterHistoryRecord {
+                    semester_id: matched_id,
+                    semester_name: sem_name,
+                    total_ects: tt.total_ects,
+                    courses: tt.courses,
+                };
+                let _ = rt.db.save_semester_history(&rec);
+                if let Ok(hist) = rt.db.load_semester_history() {
+                    state.semester_history = hist;
+                }
             }
             if let Some(notifs) = notifications {
                 state.notifications = notifs;
             }
             if let Some(n) = news {
                 state.news = n;
+            }
+            // Fetch missing CourseDetail for active enrolled/enqueued/pinned courses so prototype ECTS & tags populate.
+            let mut missing_slugs: Vec<String> = Vec::new();
+            for g in state.groups_by_id.values() {
+                if g.is_enrolled || g.is_enqueued || g.is_pinned {
+                    if let Some(slug) = g.course.slug() {
+                        if !state.course_details_by_slug.contains_key(slug)
+                            && !missing_slugs.iter().any(|s| s == slug)
+                        {
+                            missing_slugs.push(slug.to_string());
+                        }
+                    }
+                }
+            }
+            if !missing_slugs.is_empty() {
+                followups.push(SideEffect::FetchMissingActiveDetails(missing_slugs));
+            }
+            state.recompute_validation();
+        }
+        AsyncMsg::StudyHistorySynced {
+            result,
+            history,
+            details,
+        } => {
+            state.is_syncing = false;
+            match result {
+                Ok(res) => {
+                    state.semester_history = history;
+                    state.course_details_by_slug.extend(details);
+                    state.available_semesters = res.known_semesters.clone();
+                    state.recompute_study_evaluation();
+                    let toast_msg = if res.semesters_failed > 0 {
+                        state.i18n.tf(
+                            "study.sync_done_with_failures",
+                            &[
+                                ("semesters", &res.semesters_checked.to_string()),
+                                ("enriched", &res.courses_enriched.to_string()),
+                                ("total", &res.total_courses.to_string()),
+                                ("failed", &res.semesters_failed.to_string()),
+                            ],
+                        )
+                    } else {
+                        state.i18n.tf(
+                            "study.sync_done",
+                            &[
+                                ("semesters", &res.semesters_checked.to_string()),
+                                ("enriched", &res.courses_enriched.to_string()),
+                                ("total", &res.total_courses.to_string()),
+                            ],
+                        )
+                    };
+                    state.set_toast(toast_msg, res.semesters_failed > 0);
+                }
+                Err(err) => state.set_toast(err, true),
+            }
+        }
+        AsyncMsg::DetailsBatchLoaded(details) => {
+            for detail in details {
+                if let Some(pts) = detail.points {
+                    for c in &mut state.courses {
+                        if c.slug.as_deref() == Some(detail.slug.as_str()) || c.name == detail.name
+                        {
+                            c.points = Some(pts);
+                            c.slug = Some(detail.slug.clone());
+                            let _ =
+                                rt.db
+                                    .update_course_metadata(c.id, Some(pts), Some(&detail.slug));
+                        }
+                    }
+                }
+                let _ = rt.db.save_course_detail(&detail);
+                state
+                    .course_details_by_slug
+                    .insert(detail.slug.clone(), detail);
             }
             state.recompute_validation();
         }
@@ -338,6 +492,7 @@ fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) {
                         g.priority = ge.priority;
                     }
                 }
+                let _ = rt.db.save_course_detail(&detail);
                 state
                     .course_details_by_slug
                     .insert(detail.slug.clone(), detail);
@@ -353,8 +508,67 @@ fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) {
             }
             Err(err) => state.set_toast(err, true),
         },
-        AsyncMsg::TimetableGroups(res) => match res {
-            Ok(groups) => state.ingest_groups(None, groups),
+        AsyncMsg::TimetablePageLoaded {
+            requested_id,
+            result,
+        } => match result {
+            Ok(page) => {
+                let page = *page;
+                let sem_name = page
+                    .current_semester
+                    .clone()
+                    .or_else(|| {
+                        requested_id.and_then(|id| {
+                            page.semesters
+                                .iter()
+                                .find(|s| s.id == id)
+                                .map(|s| s.name.clone())
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        requested_id
+                            .map(|id| format!("Semester #{id}"))
+                            .unwrap_or_else(|| "-".to_string())
+                    });
+                let resolved_id = requested_id.or_else(|| {
+                    page.semesters
+                        .iter()
+                        .find(|s| {
+                            crate::study::classifier::normalize_polish(&s.name)
+                                == crate::study::classifier::normalize_polish(&sem_name)
+                        })
+                        .map(|s| s.id)
+                });
+
+                let mut incoming_sems = page.semesters.clone();
+                if let Some(id) = resolved_id {
+                    if !incoming_sems.iter().any(|s| s.id == id) {
+                        incoming_sems.push(crate::api::models::SemesterRef {
+                            id,
+                            name: sem_name.clone(),
+                        });
+                    }
+                    let rec = SemesterHistoryRecord {
+                        semester_id: id,
+                        semester_name: sem_name.clone(),
+                        total_ects: page.total_ects,
+                        courses: page.courses,
+                    };
+                    let _ = rt.db.save_semester_history(&rec);
+                    if let Ok(hist) = rt.db.load_semester_history() {
+                        state.semester_history = hist;
+                    }
+                }
+                state.available_semesters = merge_known_semesters(&rt.db, &incoming_sems);
+                state.viewed_semester_groups = page.groups;
+                state.viewed_semester_total_ects = page.total_ects;
+                state.timetable_source = TimetableSource::Semester {
+                    id: resolved_id,
+                    name: sem_name,
+                };
+                state.timetable_cursor = 0;
+                state.recompute_study_evaluation();
+            }
             Err(err) => state.set_toast(err, true),
         },
         AsyncMsg::PollUpdated(groups) => {
@@ -410,6 +624,7 @@ fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) {
             state.recompute_validation();
         }
     }
+    followups
 }
 
 fn spawn_side_effect(
@@ -425,11 +640,13 @@ fn spawn_side_effect(
             tokio::spawn(async move {
                 let proto = rt.client.fetch_prototype().await.map_err(|e| e.to_string());
                 let profile = rt.client.fetch_profile().await.ok();
+                let timetable = rt.client.fetch_timetable(None).await.ok().map(Box::new);
                 let notifications = rt.client.fetch_notifications().await.ok();
                 let news = rt.client.fetch_news(1, None).await.ok().map(|p| p.items);
                 let _ = tx.send(AsyncMsg::SyncFinished {
                     proto,
                     profile,
+                    timetable,
                     notifications,
                     news,
                     clock_offset_ms: rt.client.clock_offset_ms(),
@@ -472,9 +689,12 @@ fn spawn_side_effect(
                     .client
                     .fetch_timetable(sem_id)
                     .await
-                    .map(|t| t.groups)
+                    .map(Box::new)
                     .map_err(|e| e.to_string());
-                let _ = tx.send(AsyncMsg::TimetableGroups(result));
+                let _ = tx.send(AsyncMsg::TimetablePageLoaded {
+                    requested_id: sem_id,
+                    result,
+                });
             });
         }
         SideEffect::PrototypeAction { group_id, action } => {
@@ -712,6 +932,12 @@ fn spawn_side_effect(
                         .await
                         .map_err(|e| e.to_string());
                     let profile = rt_sync.client.fetch_profile().await.ok();
+                    let timetable = rt_sync
+                        .client
+                        .fetch_timetable(None)
+                        .await
+                        .ok()
+                        .map(Box::new);
                     let notifications = rt_sync.client.fetch_notifications().await.ok();
                     let news = rt_sync
                         .client
@@ -722,6 +948,7 @@ fn spawn_side_effect(
                     let _ = tx_sync.send(AsyncMsg::SyncFinished {
                         proto,
                         profile,
+                        timetable,
                         notifications,
                         news,
                         clock_offset_ms: rt_sync.client.clock_offset_ms(),
@@ -772,8 +999,96 @@ fn spawn_side_effect(
                 state.icons = crate::config::theme::IconSet::from_mode(new_cfg.ui.icons);
                 state.config = new_cfg;
                 state.i18n.reload_overrides();
+                state.recompute_study_evaluation();
                 state.set_toast("Reloaded config.toml", false);
             }
+        }
+        SideEffect::SyncStudyHistory {
+            all_semesters,
+            force,
+        } => {
+            state.is_syncing = true;
+            tokio::spawn(async move {
+                let res = sync_study_history(&rt.client, &rt.db, all_semesters, force)
+                    .await
+                    .map_err(|e| e.to_string());
+                let history = rt.db.load_semester_history().unwrap_or_default();
+                let details = rt.db.load_all_course_details().unwrap_or_default();
+                let _ = tx.send(AsyncMsg::StudyHistorySynced {
+                    result: res,
+                    history,
+                    details,
+                });
+            });
+        }
+        SideEffect::SaveStudyPlanOverride(plan_opt) => match plan_opt {
+            Some(pid) => {
+                let _ = rt.db.set_kv("study_plan_id", pid.as_str());
+            }
+            None => {
+                let _ = rt.db.delete_kv("study_plan_id");
+            }
+        },
+        SideEffect::SaveStudyScope(scope) => {
+            let _ = rt.db.set_kv("study_scope", scope.as_str());
+        }
+        SideEffect::AddManualCredit(item) => {
+            let title = item.title.clone();
+            let ects = item.ects;
+            match rt.db.insert_manual_credit(&item) {
+                Ok(_) => {
+                    state.manual_credits = rt.db.list_manual_credits().unwrap_or_default();
+                    state.recompute_study_evaluation();
+                    state.set_toast(
+                        state.i18n.tf(
+                            "study.credit_added_toast",
+                            &[("title", &title), ("ects", &ects.to_string())],
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => state.set_toast(err.to_string(), true),
+            }
+        }
+        SideEffect::DeleteManualCredit(id) => {
+            if rt.db.delete_manual_credit(id).unwrap_or(false) {
+                state.manual_credits = rt.db.list_manual_credits().unwrap_or_default();
+                state.recompute_study_evaluation();
+                state.set_toast(
+                    state
+                        .i18n
+                        .tf("study.credit_removed_toast", &[("id", &id.to_string())]),
+                    false,
+                );
+            }
+        }
+        SideEffect::ToggleCourseExcluded { slug, excluded } => {
+            match rt.db.set_course_excluded(&slug, excluded, None) {
+                Ok(()) => {
+                    state.course_overrides = rt.db.list_course_overrides().unwrap_or_default();
+                    state.recompute_study_evaluation();
+                    let key = if excluded {
+                        "study.course_excluded_toast"
+                    } else {
+                        "study.course_included_toast"
+                    };
+                    state.set_toast(state.i18n.tf(key, &[("name", &slug)]), false);
+                }
+                Err(err) => state.set_toast(err.to_string(), true),
+            }
+        }
+        SideEffect::FetchMissingActiveDetails(slugs) => {
+            tokio::spawn(async move {
+                let mut loaded = Vec::new();
+                for slug in slugs {
+                    if let Ok(detail) = rt.client.fetch_course_detail(&slug).await {
+                        loaded.push(detail);
+                    }
+                }
+                if !loaded.is_empty() {
+                    let _ = tx.send(AsyncMsg::DetailsBatchLoaded(loaded));
+                }
+            });
         }
     }
 }

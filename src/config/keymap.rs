@@ -49,11 +49,17 @@ pub enum Action {
     Tab3,
     Tab4,
     Tab5,
+    Tab6,
     ToggleSemester,
     ToggleSyllabus,
     DeleteItem,
     ClearAllItems,
     SwitchSubPane,
+    CyclePlan,
+    AddCredit,
+    SyncHistory,
+    PrevSemester,
+    NextSemester,
     Cancel,
 }
 
@@ -101,11 +107,17 @@ impl Action {
             "tab_3" => Some(Self::Tab3),
             "tab_4" => Some(Self::Tab4),
             "tab_5" => Some(Self::Tab5),
+            "tab_6" => Some(Self::Tab6),
             "toggle_semester" => Some(Self::ToggleSemester),
             "toggle_syllabus" => Some(Self::ToggleSyllabus),
             "delete_item" => Some(Self::DeleteItem),
             "clear_all_items" => Some(Self::ClearAllItems),
             "switch_sub_pane" => Some(Self::SwitchSubPane),
+            "cycle_plan" => Some(Self::CyclePlan),
+            "add_credit" => Some(Self::AddCredit),
+            "sync_history" => Some(Self::SyncHistory),
+            "prev_semester" => Some(Self::PrevSemester),
+            "next_semester" => Some(Self::NextSemester),
             "cancel" => Some(Self::Cancel),
             _ => None,
         }
@@ -146,6 +158,11 @@ impl Action {
             Self::ToggleSemester => "help.act_toggle_semester",
             Self::ToggleSyllabus => "help.act_toggle_syllabus",
             Self::DeleteItem | Self::ClearAllItems => "help.act_delete_item",
+            Self::CyclePlan => "help.act_cycle_plan",
+            Self::AddCredit => "help.act_add_credit",
+            Self::SyncHistory => "help.act_sync_history",
+            Self::PrevSemester => "help.act_prev_semester",
+            Self::NextSemester => "help.act_next_semester",
             Self::TopOfScreen
             | Self::MiddleOfScreen
             | Self::BottomOfScreen
@@ -154,6 +171,7 @@ impl Action {
             | Self::Tab3
             | Self::Tab4
             | Self::Tab5
+            | Self::Tab6
             | Self::SwitchSubPane
             | Self::Cancel => "help.act_select",
         }
@@ -176,9 +194,16 @@ impl KeyCombo {
             }
             KeyCode::Char(c) => {
                 if !mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) {
-                    mods.remove(KeyModifiers::SHIFT);
+                    if mods.contains(KeyModifiers::SHIFT) && c.is_ascii_alphabetic() {
+                        mods.remove(KeyModifiers::SHIFT);
+                        KeyCode::Char(c.to_ascii_uppercase())
+                    } else {
+                        mods.remove(KeyModifiers::SHIFT);
+                        KeyCode::Char(c)
+                    }
+                } else {
+                    KeyCode::Char(c)
                 }
-                KeyCode::Char(c)
             }
             KeyCode::BackTab => {
                 mods.remove(KeyModifiers::SHIFT);
@@ -508,6 +533,11 @@ pub fn default_normal_trie() -> KeyTrie {
     bind(&mut t, "S", Action::ToggleSyllabus);
     bind(&mut t, "d", Action::DeleteItem);
     bind(&mut t, "D", Action::ClearAllItems);
+    bind(&mut t, "m", Action::CyclePlan);
+    bind(&mut t, "o", Action::AddCredit);
+    bind(&mut t, "R", Action::SyncHistory);
+    bind(&mut t, "[", Action::PrevSemester);
+    bind(&mut t, "]", Action::NextSemester);
 
     bind(&mut t, "/", Action::SearchForward);
     bind(&mut t, "?", Action::HelpToggle);
@@ -530,6 +560,7 @@ pub fn default_normal_trie() -> KeyTrie {
     bind(&mut t, "<A-3>", Action::Tab3);
     bind(&mut t, "<A-4>", Action::Tab4);
     bind(&mut t, "<A-5>", Action::Tab5);
+    bind(&mut t, "<A-6>", Action::Tab6);
     t
 }
 

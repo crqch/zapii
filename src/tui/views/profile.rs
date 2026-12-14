@@ -59,6 +59,47 @@ pub fn render_profile(state: &AppState, frame: &mut Frame, area: Rect) {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into())
         )),
+        Line::raw(format!(
+            "{} · {}",
+            state.i18n.tf(
+                "study.current_sem_ects",
+                &[
+                    (
+                        "enrolled",
+                        &state
+                            .study_evaluation
+                            .current_semester
+                            .enrolled_ects
+                            .to_string(),
+                    ),
+                    (
+                        "planned",
+                        &(state.study_evaluation.current_semester.enqueued_ects
+                            + state.study_evaluation.current_semester.pinned_ects
+                            + state.study_evaluation.current_semester.staged_ects)
+                            .to_string(),
+                    ),
+                    (
+                        "limit",
+                        &state.study_evaluation.current_semester.limit.to_string(),
+                    ),
+                ],
+            ),
+            state.i18n.tf(
+                "study.total_ects_summary",
+                &[
+                    (
+                        "counted",
+                        &state.study_evaluation.total_ects_counted.to_string()
+                    ),
+                    (
+                        "target",
+                        &state.study_evaluation.total_ects_target.to_string()
+                    ),
+                    ("raw", &state.study_evaluation.total_ects_raw.to_string()),
+                ],
+            ),
+        )),
     ];
     let acc_block = Block::default()
         .borders(Borders::ALL)
