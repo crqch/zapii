@@ -5,8 +5,12 @@ use std::sync::Mutex;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
-use crate::api::models::{CourseListItem, FilterData, GroupJson, GroupOpeningTime, StudentProfile};
+use crate::api::models::{
+    CourseDetail, CourseListItem, FilterData, GroupJson, GroupOpeningTime, StudentProfile,
+    TimetableCourseEntry,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionType {
@@ -150,6 +154,43 @@ pub struct ActionLogEntry {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SemesterHistoryRecord {
+    pub semester_id: i64,
+    pub semester_name: String,
+    pub total_ects: Option<i32>,
+    pub courses: Vec<TimetableCourseEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualCreditRecord {
+    pub id: i64,
+    pub title: String,
+    pub ects: i32,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub semester: Option<String>,
+    pub note: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewManualCredit {
+    pub title: String,
+    pub ects: i32,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub semester: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CourseOverrideRecord {
+    pub slug: String,
+    pub excluded: bool,
+    pub note: Option<String>,
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -254,6 +295,37 @@ impl Database {
             CREATE TABLE IF NOT EXISTS kv_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS course_details_cache (
+                slug TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS semester_history_cache (
+                semester_id INTEGER PRIMARY KEY,
+                semester_name TEXT NOT NULL,
+                json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS study_manual_credits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                ects INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                semester TEXT,
+                note TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS study_course_overrides (
+                slug TEXT PRIMARY KEY,
+                excluded INTEGER NOT NULL DEFAULT 0,
+                note TEXT,
+                updated_at TEXT NOT NULL
             );
             "#,
         )?;
@@ -678,6 +750,186 @@ impl Database {
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_kv(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().expect("db lock");
+        let val = conn
+            .query_row(
+                "SELECT value FROM kv_state WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_state (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_kv(&self, key: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute("DELETE FROM kv_state WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn save_course_detail(&self, detail: &CourseDetail) -> anyhow::Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        let json = serde_json::to_string(detail)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO course_details_cache (slug, json, updated_at) VALUES (?1, ?2, ?3)",
+            params![detail.slug, json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_course_detail(&self, slug: &str) -> anyhow::Result<Option<CourseDetail>> {
+        let conn = self.conn.lock().expect("db lock");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json FROM course_details_cache WHERE slug = ?1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn load_all_course_details(&self) -> anyhow::Result<HashMap<String, CourseDetail>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare("SELECT slug, json FROM course_details_cache")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (slug, raw) = row?;
+            if let Ok(det) = serde_json::from_str::<CourseDetail>(&raw) {
+                out.insert(slug, det);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_semester_history(&self, rec: &SemesterHistoryRecord) -> anyhow::Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        let json = serde_json::to_string(rec)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO semester_history_cache (semester_id, semester_name, json, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![rec.semester_id, rec.semester_name, json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_semester_history(&self) -> anyhow::Result<Vec<SemesterHistoryRecord>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt =
+            conn.prepare("SELECT json FROM semester_history_cache ORDER BY semester_id DESC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row?;
+            if let Ok(rec) = serde_json::from_str::<SemesterHistoryRecord>(&raw) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn insert_manual_credit(&self, item: &NewManualCredit) -> anyhow::Result<i64> {
+        let conn = self.conn.lock().expect("db lock");
+        let tags_json = serde_json::to_string(&item.tags)?;
+        conn.execute(
+            "INSERT INTO study_manual_credits (title, ects, category, tags_json, semester, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                item.title,
+                item.ects,
+                item.category,
+                tags_json,
+                item.semester,
+                item.note,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_manual_credits(&self) -> anyhow::Result<Vec<ManualCreditRecord>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, ects, category, tags_json, semester, note, created_at FROM study_manual_credits ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let tags_json: String = r.get(4)?;
+            let created_str: String = r.get(7)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let created_at = DateTime::parse_from_rfc3339(&created_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(ManualCreditRecord {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                ects: r.get(2)?,
+                category: r.get(3)?,
+                tags,
+                semester: r.get(5)?,
+                note: r.get(6)?,
+                created_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_manual_credit(&self, id: i64) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().expect("db lock");
+        let changed = conn.execute(
+            "DELETE FROM study_manual_credits WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_course_excluded(
+        &self,
+        slug: &str,
+        excluded: bool,
+        note: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT OR REPLACE INTO study_course_overrides (slug, excluded, note, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![slug, if excluded { 1 } else { 0 }, note, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_course_overrides(&self) -> anyhow::Result<HashMap<String, CourseOverrideRecord>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare("SELECT slug, excluded, note FROM study_course_overrides")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CourseOverrideRecord {
+                slug: r.get(0)?,
+                excluded: r.get::<_, i64>(1)? != 0,
+                note: r.get(2)?,
+            })
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let rec = row?;
+            out.insert(rec.slug.clone(), rec);
         }
         Ok(out)
     }

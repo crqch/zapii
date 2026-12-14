@@ -23,18 +23,27 @@ where
         Int(u8),
     }
 
-    match StrOrInt::deserialize(deserializer)? {
-        StrOrInt::Int(v) => Ok(v),
-        StrOrInt::Str(s) => s
-            .trim()
-            .parse::<u8>()
-            .map_err(|e| serde::de::Error::custom(format!("invalid dayOfWeek '{s}': {e}"))),
+    match Option::<StrOrInt>::deserialize(deserializer)? {
+        None => Ok(0),
+        Some(StrOrInt::Int(v)) => Ok(v),
+        Some(StrOrInt::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(0)
+            } else {
+                trimmed
+                    .parse::<u8>()
+                    .map_err(|e| serde::de::Error::custom(format!("invalid dayOfWeek '{s}': {e}")))
+            }
+        }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CourseRef {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(
         default,
@@ -54,7 +63,7 @@ impl CourseRef {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TeacherRef {
     #[serde(default)]
     pub id: Option<i64>,
@@ -64,11 +73,17 @@ pub struct TeacherRef {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TermJson {
-    #[serde(rename = "dayOfWeek", deserialize_with = "deserialize_day_of_week")]
+    #[serde(
+        default,
+        rename = "dayOfWeek",
+        deserialize_with = "deserialize_day_of_week"
+    )]
     pub day_of_week: u8,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub start_time: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub end_time: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub classrooms: String,
@@ -117,9 +132,11 @@ fn parse_hms_or_hm(raw: &str) -> Option<NaiveTime> {
         .ok()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuaranteedSpot {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub role: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub limit: i32,
 }
 
@@ -132,6 +149,7 @@ pub struct GroupJson {
     pub extra: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub auto_enrollment: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub course: CourseRef,
     #[serde(
         default,
@@ -141,6 +159,7 @@ pub struct GroupJson {
     pub group_type: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub teacher: TeacherRef,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub num_enrolled: i32,
@@ -392,10 +411,17 @@ pub struct GroupRoster {
     pub queued: Vec<StudentRosterEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SemesterRef {
     pub id: i64,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimetableCourseEntry {
+    pub name: String,
+    pub slug: String,
+    pub points: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -404,6 +430,8 @@ pub struct TimetablePage {
     pub semesters: Vec<SemesterRef>,
     pub groups: Vec<GroupJson>,
     pub total_ects: Option<i32>,
+    #[serde(default)]
+    pub courses: Vec<TimetableCourseEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
