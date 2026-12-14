@@ -87,6 +87,9 @@ pub enum Commands {
     Notifications(NotificationsArgs),
     /// Read Institute of Computer Science news
     News(NewsArgs),
+    /// Inspect total ECTS and study plan degree requirements
+    #[command(visible_alias = "ects")]
+    Plan(PlanArgs),
     /// Inspect or initialize config.toml
     Config(ConfigArgs),
     /// Generate shell completion scripts
@@ -188,6 +191,9 @@ pub struct TimetableArgs {
     /// Download official Zapisy CSV export
     #[arg(long)]
     pub official_csv: bool,
+    /// List known/available semesters (without printing full timetable)
+    #[arg(long)]
+    pub list_semesters: bool,
 }
 
 #[derive(Debug, Args)]
@@ -292,4 +298,79 @@ pub enum ConfigSubcommand {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Study plan ID (inf-inz-2024, inf-lic-2022, inf-inz-2019, inf-lic-2019, inf-mgr-2024) or "auto"
+    #[arg(long, global = true)]
+    pub plan: Option<String>,
+    /// Evaluation scope: completed, enrolled, or planned
+    #[arg(long, global = true)]
+    pub scope: Option<String>,
+    /// Sync past semesters and course ECTS before evaluating
+    #[arg(long, global = true)]
+    pub sync: bool,
+    /// Fetch all semesters without early-stopping
+    #[arg(long, global = true)]
+    pub all_semesters: bool,
+    #[command(subcommand)]
+    pub action: Option<PlanSubcommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PlanSubcommand {
+    /// Show cumulative ECTS and degree requirements status
+    Status,
+    /// Sync past semesters and per-course ECTS/tags from Zapisy
+    Sync {
+        #[arg(long)]
+        all_semesters: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// List supported study plans and key requirements
+    #[command(visible_alias = "list-plans")]
+    Plans,
+    /// Set default study plan ("auto" or plan ID)
+    Set { plan: String },
+    /// Manage manual/external credits (internship, English B2, thesis, external HS)
+    Credits(CreditsArgs),
+    /// Exclude a Zapisy course slug from study plan counting
+    Exclude {
+        slug: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Re-include a previously excluded Zapisy course slug
+    Include { slug: String },
+}
+
+#[derive(Debug, Args)]
+pub struct CreditsArgs {
+    #[command(subcommand)]
+    pub action: CreditsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CreditsSubcommand {
+    /// List manual/external credits
+    List,
+    /// Add an external or manual credit entry
+    Add {
+        #[arg(long)]
+        category: String,
+        #[arg(long)]
+        ects: i32,
+        #[arg(long)]
+        title: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        semester: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Remove a manual credit by ID
+    Rm { id: i64 },
 }

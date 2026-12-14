@@ -12,13 +12,18 @@ use crate::api::export::{groups_to_csv, groups_to_ics};
 use crate::api::models::{CourseListItem, PrototypeAction, StudentProfile};
 use crate::auth::AuthService;
 use crate::cli::{
-    AuthSubcommand, Cli, Commands, ConfigSubcommand, CoursesSubcommand, GroupsSubcommand,
-    NotificationsSubcommand, QueueSubcommand,
+    AuthSubcommand, Cli, Commands, ConfigSubcommand, CoursesSubcommand, CreditsSubcommand,
+    GroupsSubcommand, NotificationsSubcommand, PlanArgs, PlanSubcommand, QueueSubcommand,
 };
 use crate::config::{AppPaths, AuthMethod, Config};
 use crate::i18n::I18n;
 use crate::queue::{QueueManager, StageActionParams};
-use crate::storage::db::{ActionType, Database, TriggerKind};
+use crate::storage::db::{ActionType, Database, NewManualCredit, TriggerKind};
+use crate::study::{
+    build_study_evaluation, load_known_semesters, merge_known_semesters, parse_manual_category,
+    sync_study_history, EvaluationScope, RequirementStatus, RequirementUnit, StudyEvalContext,
+    StudyEvaluation, StudyPlanId,
+};
 
 pub struct AppRuntime {
     pub paths: AppPaths,
@@ -103,6 +108,54 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&profile)?);
             } else {
                 print_profile(&profile, &rt.i18n);
+                let courses = rt.db.load_courses_cache().unwrap_or_default();
+                let filters = rt
+                    .db
+                    .load_filters_cache()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let groups = rt.db.load_groups_cache().unwrap_or_default();
+                let actions = rt.queue.list_actions().unwrap_or_default();
+                let eval = build_study_evaluation(&StudyEvalContext {
+                    db: &rt.db,
+                    study_cfg: &rt.config.study,
+                    plan_cli_override: None,
+                    scope_override: None,
+                    profile: Some(&profile),
+                    courses_catalog: &courses,
+                    filters: &filters,
+                    groups_by_id: &groups,
+                    queued_actions: &actions,
+                });
+                println!(
+                    "{}",
+                    rt.i18n.tf(
+                        "study.current_sem_ects",
+                        &[
+                            ("enrolled", &eval.current_semester.enrolled_ects.to_string()),
+                            (
+                                "planned",
+                                &(eval.current_semester.enqueued_ects
+                                    + eval.current_semester.pinned_ects
+                                    + eval.current_semester.staged_ects)
+                                    .to_string()
+                            ),
+                            ("limit", &eval.current_semester.limit.to_string()),
+                        ]
+                    )
+                );
+                println!(
+                    "{}",
+                    rt.i18n.tf(
+                        "study.total_ects_summary",
+                        &[
+                            ("counted", &eval.total_ects_counted.to_string()),
+                            ("target", &eval.total_ects_target.to_string()),
+                            ("raw", &eval.total_ects_raw.to_string()),
+                        ]
+                    )
+                );
             }
             Ok(())
         }
@@ -321,6 +374,46 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
             }
         },
         Commands::Timetable(t_args) => {
+            if t_args.list_semesters {
+                let mut known = load_known_semesters(&rt.db);
+                let tt = rt.client.fetch_timetable(t_args.semester).await?;
+                if !tt.semesters.is_empty() {
+                    known = merge_known_semesters(&rt.db, &tt.semesters);
+                }
+                let cached_history = rt.db.load_semester_history().unwrap_or_default();
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "current_semester": tt.current_semester,
+                            "semesters": known,
+                        }))?
+                    );
+                } else {
+                    if let Some(cur) = &tt.current_semester {
+                        println!("Current: {cur}");
+                    }
+                    for sem in &known {
+                        let cached = cached_history.iter().find(|h| h.semester_id == sem.id);
+                        if let Some(c) = cached {
+                            let ects = c
+                                .total_ects
+                                .map(|e| format!("{e} ECTS"))
+                                .unwrap_or_else(|| "- ECTS".to_string());
+                            println!(
+                                "#{:<4} {} | {ects} ({} courses)",
+                                sem.id,
+                                sem.name,
+                                c.courses.len()
+                            );
+                        } else {
+                            println!("#{:<4} {}", sem.id, sem.name);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
             if t_args.official_csv {
                 let csv = rt.client.fetch_calendar_csv().await?;
                 if let Some(path) = t_args.export_csv {
@@ -343,14 +436,69 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
                 let _ = rt.db.save_courses_cache(&proto.courses);
                 let _ = rt.db.save_filters_cache(&proto.filters);
                 let _ = rt.db.upsert_groups_cache(None, &proto.groups);
+                let mut details = rt.db.load_all_course_details().unwrap_or_default();
+                let mut active_slugs: Vec<String> = Vec::new();
+                for g in &proto.groups {
+                    if g.is_enrolled || g.is_enqueued || g.is_pinned {
+                        if let Some(slug) = g.course.slug() {
+                            if !details.contains_key(slug)
+                                && !active_slugs.iter().any(|s| s == slug)
+                            {
+                                active_slugs.push(slug.to_string());
+                            }
+                        }
+                    }
+                }
+                for slug in active_slugs {
+                    if let Ok(det) = rt.client.fetch_course_detail(&slug).await {
+                        let _ = rt.db.save_course_detail(&det);
+                        details.insert(slug, det);
+                    }
+                }
+                let mut seen_courses = std::collections::HashSet::new();
+                let mut sum = 0i32;
+                let mut any_pts = false;
+                for g in &proto.groups {
+                    if !(g.is_enrolled || g.is_enqueued || g.is_pinned) {
+                        continue;
+                    }
+                    let key = g
+                        .course
+                        .slug()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| g.course.name.clone());
+                    if !seen_courses.insert(key.clone()) {
+                        continue;
+                    }
+                    let pts = g
+                        .course
+                        .slug()
+                        .and_then(|s| details.get(s).and_then(|d| d.points))
+                        .or_else(|| {
+                            proto
+                                .courses
+                                .iter()
+                                .find(|c| {
+                                    c.slug.as_deref() == g.course.slug() || c.name == g.course.name
+                                })
+                                .and_then(|c| c.points)
+                        });
+                    if let Some(p) = pts {
+                        sum += p;
+                        any_pts = true;
+                    }
+                }
                 (
                     proto.groups,
-                    None,
+                    any_pts.then_some(sum),
                     Some(rt.i18n.t_owned("timetable.prototype_mode")),
                 )
             } else {
                 let tt = rt.client.fetch_timetable(t_args.semester).await?;
                 let _ = rt.db.upsert_groups_cache(None, &tt.groups);
+                if !tt.semesters.is_empty() {
+                    let _ = merge_known_semesters(&rt.db, &tt.semesters);
+                }
                 (tt.groups, tt.total_ects, tt.current_semester)
             };
 
@@ -593,6 +741,7 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Commands::Plan(p_args) => handle_plan(p_args, rt, json_mode).await,
     }
 }
 
@@ -1032,4 +1181,382 @@ fn prompt_line(prompt: &str) -> anyhow::Result<String> {
     let mut buf = String::new();
     io::stdin().read_line(&mut buf)?;
     Ok(buf.trim().to_string())
+}
+
+async fn handle_plan(args: PlanArgs, rt: &AppRuntime, json_mode: bool) -> anyhow::Result<()> {
+    let plan_override = match args.plan.as_deref() {
+        Some(raw) if !raw.eq_ignore_ascii_case("auto") => Some(
+            StudyPlanId::parse(raw).with_context(|| format!("Unknown study plan ID '{raw}'"))?,
+        ),
+        _ => None,
+    };
+    let scope_override = match args.scope.as_deref() {
+        Some(raw) => Some(EvaluationScope::parse(raw).with_context(|| {
+            format!("Unknown scope '{raw}'. Use completed, enrolled, or planned.")
+        })?),
+        None => None,
+    };
+
+    match args.action {
+        Some(PlanSubcommand::Plans) => {
+            if json_mode {
+                let items: Vec<_> = StudyPlanId::all()
+                    .iter()
+                    .map(|p| {
+                        let s = p.spec();
+                        json!({
+                            "id": p.as_str(),
+                            "name": rt.i18n.t(p.i18n_name_key()),
+                            "total_ects": s.total_ects_required,
+                            "semesters": s.semesters_count,
+                            "diploma_ects": s.diploma_ects,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                for p in StudyPlanId::all() {
+                    let s = p.spec();
+                    println!(
+                        "{:<14} | {:>3} ECTS ({} sem, {} dyplom) | {}",
+                        p.as_str(),
+                        s.total_ects_required,
+                        s.semesters_count,
+                        s.diploma_ects,
+                        rt.i18n.t(p.i18n_name_key())
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some(PlanSubcommand::Set { plan }) => {
+            if plan.eq_ignore_ascii_case("auto") {
+                rt.db.delete_kv("study_plan_id")?;
+                if json_mode {
+                    println!("{}", json!({"plan": "auto"}));
+                } else {
+                    println!(
+                        "{}",
+                        rt.i18n.tf("study.plan_set_toast", &[("plan", "auto")])
+                    );
+                }
+            } else {
+                let parsed = StudyPlanId::parse(&plan)
+                    .with_context(|| format!("Unknown study plan ID '{plan}'"))?;
+                rt.db.set_kv("study_plan_id", parsed.as_str())?;
+                if json_mode {
+                    println!("{}", json!({"plan": parsed.as_str()}));
+                } else {
+                    println!(
+                        "{}",
+                        rt.i18n
+                            .tf("study.plan_set_toast", &[("plan", parsed.as_str())])
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some(PlanSubcommand::Sync {
+            all_semesters,
+            force,
+        }) => {
+            let res = sync_study_history(&rt.client, &rt.db, all_semesters, force).await?;
+            if let Ok(prof) = rt.client.fetch_profile().await {
+                let _ = rt.db.save_profile_cache(&prof);
+            }
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if res.semesters_failed > 0 {
+                println!(
+                    "{}",
+                    rt.i18n.tf(
+                        "study.sync_done_with_failures",
+                        &[
+                            ("semesters", &res.semesters_checked.to_string()),
+                            ("enriched", &res.courses_enriched.to_string()),
+                            ("total", &res.total_courses.to_string()),
+                            ("failed", &res.semesters_failed.to_string()),
+                        ]
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    rt.i18n.tf(
+                        "study.sync_done",
+                        &[
+                            ("semesters", &res.semesters_checked.to_string()),
+                            ("enriched", &res.courses_enriched.to_string()),
+                            ("total", &res.total_courses.to_string()),
+                        ]
+                    )
+                );
+            }
+            Ok(())
+        }
+        Some(PlanSubcommand::Credits(c_args)) => match c_args.action {
+            CreditsSubcommand::List => {
+                let list = rt.db.list_manual_credits()?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else if list.is_empty() {
+                    println!("No manual credits recorded.");
+                } else {
+                    for c in list {
+                        println!(
+                            "#{:<3} {:>2} ECTS | {:<12} | {} | tags={:?}",
+                            c.id, c.ects, c.category, c.title, c.tags
+                        );
+                    }
+                }
+                Ok(())
+            }
+            CreditsSubcommand::Add {
+                category,
+                ects,
+                title,
+                tags,
+                semester,
+                note,
+            } => {
+                if parse_manual_category(&category).is_none() {
+                    bail!("Unknown category '{category}'. Examples: internship, hs, language, thesis, publication, project, team-project, team-work, i1, iinz, i2, k1, kinz, k2, ps, s");
+                }
+                let id = rt.db.insert_manual_credit(&NewManualCredit {
+                    title: title.clone(),
+                    ects,
+                    category: category.clone(),
+                    tags,
+                    semester,
+                    note,
+                })?;
+                if json_mode {
+                    println!("{}", json!({"id": id, "title": title, "ects": ects}));
+                } else {
+                    println!(
+                        "{}",
+                        rt.i18n.tf(
+                            "study.credit_added_toast",
+                            &[("title", &title), ("ects", &ects.to_string())]
+                        )
+                    );
+                }
+                Ok(())
+            }
+            CreditsSubcommand::Rm { id } => {
+                let removed = rt.db.delete_manual_credit(id)?;
+                if json_mode {
+                    println!("{}", json!({"removed": removed, "id": id}));
+                } else if removed {
+                    println!(
+                        "{}",
+                        rt.i18n
+                            .tf("study.credit_removed_toast", &[("id", &id.to_string())])
+                    );
+                } else {
+                    bail!("Manual credit #{id} not found");
+                }
+                Ok(())
+            }
+        },
+        Some(PlanSubcommand::Exclude { slug, note }) => {
+            rt.db.set_course_excluded(&slug, true, note.as_deref())?;
+            if json_mode {
+                println!("{}", json!({"slug": slug, "excluded": true}));
+            } else {
+                println!(
+                    "{}",
+                    rt.i18n
+                        .tf("study.course_excluded_toast", &[("name", &slug)])
+                );
+            }
+            Ok(())
+        }
+        Some(PlanSubcommand::Include { slug }) => {
+            rt.db.set_course_excluded(&slug, false, None)?;
+            if json_mode {
+                println!("{}", json!({"slug": slug, "excluded": false}));
+            } else {
+                println!(
+                    "{}",
+                    rt.i18n
+                        .tf("study.course_included_toast", &[("name", &slug)])
+                );
+            }
+            Ok(())
+        }
+        None | Some(PlanSubcommand::Status) => {
+            if args.sync {
+                let _ = sync_study_history(&rt.client, &rt.db, args.all_semesters, false).await?;
+                if let Ok(prof) = rt.client.fetch_profile().await {
+                    let _ = rt.db.save_profile_cache(&prof);
+                }
+            }
+            let profile = rt.db.load_profile_cache().ok().flatten();
+            let courses = rt.db.load_courses_cache().unwrap_or_default();
+            let filters = rt
+                .db
+                .load_filters_cache()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let groups = rt.db.load_groups_cache().unwrap_or_default();
+            let actions = rt.queue.list_actions().unwrap_or_default();
+
+            let eval = build_study_evaluation(&StudyEvalContext {
+                db: &rt.db,
+                study_cfg: &rt.config.study,
+                plan_cli_override: plan_override,
+                scope_override,
+                profile: profile.as_ref(),
+                courses_catalog: &courses,
+                filters: &filters,
+                groups_by_id: &groups,
+                queued_actions: &actions,
+            });
+
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&eval)?);
+            } else {
+                print_study_evaluation(&eval, &rt.i18n);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_study_evaluation(eval: &StudyEvaluation, i18n: &I18n) {
+    let plan_name = i18n.t(eval.plan_id.i18n_name_key());
+    let mode_badge = if eval.auto_detected {
+        i18n.t("study.auto_badge")
+    } else {
+        i18n.t("study.manual_badge")
+    };
+    let scope_name = i18n.t(eval.scope.i18n_key());
+    println!("=== {} ===", i18n.t("study.title"));
+    println!(
+        "{}: {} ({}, {mode_badge}) | {scope_name}",
+        i18n.t("study.plan_label"),
+        plan_name,
+        eval.plan_id.as_str()
+    );
+    println!(
+        "{}",
+        i18n.tf(
+            "study.total_ects_summary",
+            &[
+                ("counted", &eval.total_ects_counted.to_string()),
+                ("target", &eval.total_ects_target.to_string()),
+                ("raw", &eval.total_ects_raw.to_string()),
+            ]
+        )
+    );
+    println!(
+        "{}",
+        i18n.tf(
+            "study.breakdown_line",
+            &[
+                ("past", &eval.past_zapisy_ects.to_string()),
+                ("enrolled", &eval.current_enrolled_ects.to_string()),
+                ("planned", &eval.current_planned_delta_ects.to_string()),
+                ("manual", &eval.manual_credits_ects.to_string()),
+            ]
+        )
+    );
+    if let Some(prev) = eval.usos_prev_ects {
+        println!(
+            "{}",
+            i18n.tf("study.usos_prev_label", &[("ects", &prev.to_string())])
+        );
+    }
+    println!(
+        "{}",
+        i18n.tf(
+            "study.current_sem_ects",
+            &[
+                ("enrolled", &eval.current_semester.enrolled_ects.to_string()),
+                (
+                    "planned",
+                    &(eval.current_semester.enqueued_ects
+                        + eval.current_semester.pinned_ects
+                        + eval.current_semester.staged_ects)
+                        .to_string()
+                ),
+                ("limit", &eval.current_semester.limit.to_string()),
+            ]
+        )
+    );
+    if let Some(sp) = &eval.semester_progress {
+        let status = if sp.meets_target {
+            i18n.t("study.semester_ok")
+        } else if sp.meets_with_deficit {
+            i18n.t("study.semester_deficit")
+        } else {
+            i18n.t("study.semester_fail")
+        };
+        println!(
+            "{} — {status}",
+            i18n.tf(
+                "study.semester_progress_line",
+                &[
+                    ("sem", &sp.study_semester.to_string()),
+                    ("current", &sp.counted_ects_excl_thesis.to_string()),
+                    ("target", &sp.target_ects.to_string()),
+                    ("min", &sp.min_with_deficit.to_string()),
+                ]
+            )
+        );
+        if !sp.overdue_mandatory.is_empty() {
+            println!(
+                "! {}",
+                i18n.tf(
+                    "study.overdue_mandatory",
+                    &[("courses", &sp.overdue_mandatory.join(", "))]
+                )
+            );
+        }
+    }
+
+    println!(
+        "\n{}:",
+        i18n.tf(
+            "study.requirements_title",
+            &[
+                ("met", &eval.met_count.to_string()),
+                ("planned", &eval.planned_met_count.to_string()),
+                ("total", &eval.total_requirements_count.to_string()),
+            ]
+        )
+    );
+    for req in &eval.requirements {
+        let badge = match req.status {
+            RequirementStatus::Met => "[OK]",
+            RequirementStatus::MetWithPlanned => "[~ ]",
+            RequirementStatus::Unmet => "[X ]",
+            RequirementStatus::ExternalPending => "[? ]",
+        };
+        let label = i18n.t(&req.label_key);
+        let prog = match req.unit {
+            RequirementUnit::Bool => format!("{}/{}", req.planned_value, req.target_value),
+            RequirementUnit::Courses => format!("{}/{} szt.", req.planned_value, req.target_value),
+            RequirementUnit::Ects => {
+                if req.planned_value != req.current_value {
+                    format!(
+                        "{} (+{}) / {} ECTS",
+                        req.current_value,
+                        req.planned_value - req.current_value,
+                        req.target_value
+                    )
+                } else {
+                    format!("{} / {} ECTS", req.current_value, req.target_value)
+                }
+            }
+        };
+        let matched = if req.matched_courses.is_empty() {
+            req.note.clone().unwrap_or_default()
+        } else {
+            req.matched_courses.join(", ")
+        };
+        println!("  {badge} {label:<44} | {prog:<18} | {matched}");
+    }
 }
