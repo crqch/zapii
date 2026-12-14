@@ -10,10 +10,11 @@
 | `src/auth/` | USOS CAS (`cas.rs`), Django credentials (`django.rs`), cookie import, and `SecretStore` |
 | `src/config/` | XDG path discovery, `config.toml` parser, color themes, icon sets, and `KeyTrie` |
 | `src/i18n/` | Embedded `en`/`pl` TOML translation catalogs, interpolation, and local overrides |
-| `src/storage/` | WAL-mode SQLite cache (courses, groups, filters, profile, opening times) and action queue |
+| `src/storage/` | WAL-mode SQLite cache (courses, groups, filters, profile, opening times, history, manual credits) and action queue |
+| `src/study/` | Study plan rules (UWr CS I/II st.), course classifier, ECTS evaluator, and semester history sync |
 | `src/queue/` | Pre-flight validator (`validator.rs`) and server-clock-synced `QueueScheduler` |
 | `src/cli/` | Clap command tree, JSON/localized formatters, and shell completion generator |
-| `src/tui/` | Pure TEA-style `AppState`, Vim modal input handler, shared modals, and 5 tab views |
+| `src/tui/` | Pure TEA-style `AppState`, Vim modal input handler, shared modals, and 6 tab views |
 
 ## Why `zapii` Uses Timetable Prototype Endpoints Instead of `/api/v1/`
 

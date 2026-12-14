@@ -15,6 +15,9 @@ A fast, customizable Rust + Ratatui TUI and CLI client for [`zapisy.ii.uni.wroc.
   - Syncs server clock from HTTP `Date` headers, performs pre-opening warmup (`T - 15s`), fires just after opening (`+50ms`), retries bounded `403` clock skew, and applies `set_queue_priority` immediately.
   - Pre-flight validator warns on **35 / 45 ECTS** limits, time conflicts, `auto_enrollment` groups, and sessions expiring before opening.
   - Runs live inside the TUI or headlessly via `zapii queue run` (e.g., with [`examples/zapii-queue.service`](examples/zapii-queue.service)).
+- **Study Plan & Total ECTS Tracker:**
+  - Calculates live current-semester ECTS (`enrolled + planned / 35 or 45`) and cumulative degree ECTS across past semesters, current enrollments, planned prototype groups, and external/manual credits (internship, English B2/B2+, thesis, external HS).
+  - Checks all degree & semester-passing requirements for UWr CS study plans (`inf-inz-2024` / Res. 163/2023, `inf-lic-2022` / Res. 91/2022, `inf-inz-2019`, `inf-lic-2019`, `inf-mgr-2024`).
 - **Vim-first Ratatui TUI:**
   - Numeric counts (`5j`, `12G`, `2gt`), `gg`/`G`, `<C-d>`/`<C-u>`, `<C-f>`/`<C-b>`, `H`/`M`/`L`, `<C-w> h/l`, `/` fuzzy search (`nucleo-matcher`), `:` command bar with `<Tab>` completion, `v` Visual multi-select, and dynamic `?` help modal.
 - **Full Customizability:** Configure themes (`catppuccin-mocha`, `gruvbox-dark`, `tokyo-night`, `nord`, `light`, `ansi`, or hex overrides), icon sets (`nerd`, `unicode`, `ascii`), polling intervals, and arbitrary multi-key chords in [`config.toml`](examples/config.toml).
@@ -75,8 +78,10 @@ zapii queue arm
 zapii queue list
 zapii queue run --once   # headless executor (or systemd unit)
 
-# Profile, notifications, news, shell completions
+# Profile, study plan & total ECTS, notifications, news, shell completions
 zapii --lang pl profile
+zapii plan --sync
+zapii plan credits add --category internship --ects 4 --title "Summer internship"
 zapii notifications list
 zapii news --page 1
 zapii completions zsh > _zapii
@@ -88,19 +93,20 @@ Every subcommand supports `--json` for scripting and `--lang en|pl` for localiza
 
 | Key | Action |
 |---|---|
-| `gt` / `gT` / `1gt..5gt` / `<Tab>` / `<S-Tab>` / `<A-1>..<A-5>` | Switch between Timetable, Courses, Queue, Profile, Inbox |
+| `gt` / `gT` / `1gt..6gt` / `<Tab>` / `<S-Tab>` / `<A-1>..<A-6>` | Switch between Timetable, Courses, Queue, Profile, Inbox, Study Plan |
 | `j` / `k`, `5j`, `gg` / `G`, `<C-d>` / `<C-u>` | Vim navigation with numeric count prefixes |
 | `h` / `l` or `<C-w> h` / `<C-w> l` | Switch panes |
 | `/` | Fuzzy search courses |
 | `f` | Open multi-facet filter modal (tags, effects, type, 1st year, open spots) |
 | `e` | Enqueue immediately (if open) or stage in automation queue (if closed) |
-| `x` | Dequeue / unenroll / remove from queue |
+| `x` | Dequeue / unenroll / remove from queue / exclude course in Study Plan |
 | `p` | Pin / unpin group in prototype |
 | `P` / `+` / `-` | Set or adjust queue priority (`1..10`) |
 | `v` | Visual mode to select multiple groups and press `e` for a preference chain |
 | `a` / `c` | Arm/disarm automation queue / run pre-flight check |
-| `S` / `s` / `Enter` | Toggle syllabus / toggle prototype vs semester / open group roster |
-| `:` | Command bar (`:arm`, `:sync`, `:theme nord`, `:lang pl`, `:export ics out.ics`, `:reload`, `:q`) |
+| `S` / `s` / `Enter` | Toggle syllabus / toggle prototype vs semester (or Study Plan scope) / open group roster |
+| `m` / `o` / `R` | Cycle study plan / add external credit / sync semester history |
+| `:` | Command bar (`:arm`, `:sync`, `:sync-history`, `:plan <id|auto>`, `:scope <completed|enrolled|planned>`, `:theme nord`, `:lang pl`, `:export ics out.ics`, `:reload`, `:q`) |
 | `?` | Dynamic keybindings & commands reference |
 
 ## Documentation & Examples

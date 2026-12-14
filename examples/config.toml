@@ -1,7 +1,7 @@
 [general]
 base_url = "https://zapisy.ii.uni.wroc.pl"
 cas_url = "https://login.usos.uwr.edu.pl/cas/"
-default_tab = "timetable"          # timetable | courses | queue | profile | inbox
+default_tab = "timetable"          # timetable | courses | queue | profile | inbox | plan
 language = "auto"                  # auto | en | pl
 poll_interval_secs = 60
 
@@ -34,6 +34,11 @@ compact = false
 # pinned = "#89b4fa"
 # staged_armed = "#cba6f7"
 # conflict = "#f38ba8"
+
+[study]
+plan = "auto"                      # auto | inf-inz-2024 | inf-lic-2022 | inf-inz-2019 | inf-lic-2019 | inf-mgr-2024
+include_planned = true             # count enqueued/pinned/staged prototype courses in requirement checks
+az_exemptions = 0                  # MSc only: 0..2 (reduces AZ requirement by 6 ECTS per passed AiSD/MD at admission)
 
 [keybindings.normal]
 # Custom multi-key sequences supported (e.g. "<Space> r", "g g", "<C-d>")
