@@ -1,3 +1,5 @@
+//! Enrollment automation queue: staging, preference chains, pre-flight checks, and scheduling.
+
 pub mod model;
 pub mod scheduler;
 pub mod validator;

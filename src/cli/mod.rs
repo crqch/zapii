@@ -1,3 +1,5 @@
+//! Clap command-line parser and JSON/localized command handlers.
+
 pub mod commands;
 
 use std::path::PathBuf;

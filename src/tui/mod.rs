@@ -1,3 +1,5 @@
+//! Interactive Ratatui terminal UI with a Vim modal input engine and live async updates.
+
 pub mod app;
 pub mod components;
 pub mod input;

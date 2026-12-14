@@ -1,0 +1,44 @@
+[general]
+base_url = "https://zapisy.ii.uni.wroc.pl"
+cas_url = "https://login.usos.uwr.edu.pl/cas/"
+default_tab = "timetable"          # timetable | courses | queue | profile | inbox
+language = "auto"                  # auto | en | pl
+poll_interval_secs = 60
+
+[auth]
+method = "usos"                    # usos | django | cookie
+store = "keyring"                  # keyring | file
+auto_relogin = false               # opt-in credential persistence for >14-day sessions
+
+[automation]
+clock_sync = true
+fire_offset_ms = 50
+warmup_secs = 15
+max_retries = 5
+max_requests_per_sec = 4
+poll_when_open_secs = 5
+notify_command = ""                # e.g. "notify-send 'zapii'"
+bell_on_event = true
+
+[ui]
+theme = "catppuccin-mocha"         # catppuccin-mocha | gruvbox-dark | tokyo-night | nord | light | ansi
+icons = "unicode"                  # nerd | unicode | ascii
+timetable_start_hour = 8
+timetable_end_hour = 20
+compact = false
+
+[ui.colors]
+# Optional semantic color overrides (#rrggbb or ANSI color name)
+# enrolled = "#a6e3a1"
+# enqueued = "#f9e2af"
+# pinned = "#89b4fa"
+# staged_armed = "#cba6f7"
+# conflict = "#f38ba8"
+
+[keybindings.normal]
+# Custom multi-key sequences supported (e.g. "<Space> r", "g g", "<C-d>")
+# "<Space> r" = "refresh"
+# "Z Z" = "quit"
+
+[keybindings.visual]
+# "e" = "enqueue_or_stage"

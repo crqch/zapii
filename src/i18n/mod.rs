@@ -1,3 +1,5 @@
+//! Internationalization (`en` and `pl`) with embedded TOML catalogs and user overrides.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

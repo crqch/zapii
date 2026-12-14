@@ -1,3 +1,6 @@
+//! Authentication flows (USOS CAS, Django credentials, cookie import) and long-lived
+//! session persistence across CLI/TUI invocations.
+
 pub mod cas;
 pub mod django;
 pub mod store;

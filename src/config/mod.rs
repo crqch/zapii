@@ -1,3 +1,5 @@
+//! XDG path discovery, TOML configuration loading, color themes, and Vim keymap compilation.
+
 pub mod keymap;
 pub mod theme;
 
