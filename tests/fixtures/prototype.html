@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html>
+<body>
+<script id="timetable-data" type="application/json">
+[
+  {
+    "id": 1001,
+    "limit": 20,
+    "extra": "",
+    "auto_enrollment": false,
+    "course": {"url": "/courses/aisd-26z", "name": "Algorytmy i struktury danych", "shortName": "AiSD"},
+    "type": "ćwiczenia",
+    "url": "/courses/group/1001",
+    "teacher": {"id": 11, "url": "/users/employees/11/", "name": "Jan Kowalski"},
+    "num_enrolled": 18,
+    "term": [{"dayOfWeek": "1", "start_time": "10:15:00", "end_time": "12:00:00", "classrooms": "105"}],
+    "guaranteed_spots": [{"role": "ISIM", "limit": 2}],
+    "is_enrolled": true,
+    "is_enqueued": false,
+    "is_pinned": false,
+    "can_enqueue": false,
+    "can_dequeue": true,
+    "action_url": "/timetable/prototype/action/1001/"
+  },
+  {
+    "id": 1002,
+    "limit": 120,
+    "extra": "",
+    "auto_enrollment": true,
+    "course": {"url": "/courses/aisd-26z", "name": "Algorytmy i struktury danych", "shortName": "AiSD"},
+    "type": "wykład",
+    "url": "/courses/group/1002",
+    "teacher": {"id": 12, "url": "/users/employees/12/", "name": "Anna Nowak"},
+    "num_enrolled": 80,
+    "term": [{"dayOfWeek": "2", "start_time": "12:15:00", "end_time": "14:00:00", "classrooms": "25"}],
+    "guaranteed_spots": [],
+    "is_enrolled": false,
+    "is_enqueued": false,
+    "is_pinned": true,
+    "can_enqueue": null,
+    "can_dequeue": null,
+    "action_url": "/timetable/prototype/action/1002/"
+  }
+]
+</script>
+<script id="courses-list" type="application/json">
+[
+  {"id": 42, "name": "Algorytmy i struktury danych", "courseType": 1, "recommendedForFirstYear": false, "owner": 12, "effects": [1], "tags": [2], "url": "/timetable/prototype/course/42/"},
+  {"id": 43, "name": "Programowanie funkcyjne", "courseType": 2, "recommendedForFirstYear": true, "owner": 11, "effects": [2], "tags": [1], "url": "/timetable/prototype/course/43/"}
+]
+</script>
+<script id="filters-data" type="application/json">
+{
+  "allEffects": {"1": "Algorytmika", "2": "Programowanie"},
+  "allTags": {"1": "Funkcyjne", "2": "Obowiązkowe"},
+  "allOwners": {"11": ["Jan", "Kowalski", true], "12": ["Anna", "Nowak"]},
+  "allTypes": {"1": "Obowiązkowy", "2": "Informatyczny"}
+}
+</script>
+</body>
+</html>
