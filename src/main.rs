@@ -5,7 +5,7 @@ use tracing_subscriber::EnvFilter;
 
 use zapii::api::client::ZapisyClient;
 use zapii::auth::{AuthService, AutoReloginHook};
-use zapii::cli::commands::{execute_cli, AppRuntime};
+use zapii::cli::commands::{execute_cli, write_completions, AppRuntime};
 use zapii::cli::{Cli, Commands};
 use zapii::config::{AppPaths, Config};
 use zapii::i18n::{I18n, Locale};
@@ -19,10 +19,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Handle shell completions without touching config/DB/logs.
     if let Some(Commands::Completions { shell }) = cli.command {
-        use clap::CommandFactory;
-        let mut cmd = Cli::command();
-        clap_complete::generate(shell, &mut cmd, "zapii", &mut std::io::stdout());
-        return Ok(());
+        return write_completions(shell);
     }
 
     let paths = AppPaths::discover(cli.config.as_deref())?;

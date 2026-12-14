@@ -224,7 +224,7 @@ pub fn render_footer(state: &AppState, frame: &mut Frame, area: Rect) {
             Span::styled("_", Style::default().fg(state.theme.enqueued)),
         ]),
         _ => Line::from(Span::styled(
-            " ? Help · / Search · : Command · r Sync · e Enqueue/Stage · x Dequeue · p Pin · a Arm · q Quit",
+            state.i18n.t("common.footer_hints"),
             Style::default().fg(state.theme.muted),
         )),
     };
@@ -249,7 +249,7 @@ pub fn render_help_modal(state: &AppState, frame: &mut Frame) {
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        "Commands: :sync, :arm, :disarm, :check, :enroll <id>, :stage <id> [prio], :priority <id> <1-10>, :theme <name>, :lang <en|pl>, :export <ics|csv> <path>, :reload, :login, :q",
+        state.i18n.t("help.commands_hint"),
         Style::default().fg(state.theme.muted),
     ));
 
@@ -329,8 +329,9 @@ pub fn render_filter_modal(state: &AppState, frame: &mut Frame) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(state.theme.border_focused))
         .title(format!(
-            " {} (Space toggle · c clear · Esc close) ",
-            state.i18n.t("courses.filter_title")
+            " {} ({}) ",
+            state.i18n.t("courses.filter_title"),
+            state.i18n.t("common.filter_modal_hints")
         ))
         .style(Style::default().bg(state.theme.panel_bg).fg(state.theme.fg));
 
@@ -372,6 +373,49 @@ pub fn render_roster_modal(state: &AppState, frame: &mut Frame) {
     let area = centered_rect(76, 80, frame.area());
     frame.render_widget(Clear, area);
 
+    let limit_str = state
+        .groups_by_id
+        .get(&roster.group_id)
+        .map(|g| g.total_limit().to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let enrolled_hdr = state.i18n.tf(
+        "courses.roster_enrolled",
+        &[
+            ("count", &roster.enrolled.len().to_string()),
+            ("limit", &limit_str),
+        ],
+    );
+    let current_user = state
+        .profile
+        .as_ref()
+        .map(|p| p.username.as_str())
+        .or_else(|| state.session.as_ref().and_then(|s| s.username.as_deref()))
+        .unwrap_or("");
+    let pos_str = roster
+        .queued
+        .iter()
+        .position(|s| !current_user.is_empty() && s.album == current_user)
+        .map(|idx| format!("#{}", idx + 1))
+        .unwrap_or_else(|| {
+            if state
+                .groups_by_id
+                .get(&roster.group_id)
+                .map(|g| g.is_enqueued)
+                .unwrap_or(false)
+            {
+                state.i18n.t_owned("status.enqueued")
+            } else {
+                state.i18n.t_owned("courses.roster_not_in_queue")
+            }
+        });
+    let queued_hdr = state.i18n.tf(
+        "courses.roster_queued",
+        &[
+            ("count", &roster.queued.len().to_string()),
+            ("pos", &pos_str),
+        ],
+    );
+
     let mut lines = vec![
         Line::styled(
             format!("{} — {}", roster.group_title, roster.terms_text),
@@ -380,7 +424,7 @@ pub fn render_roster_modal(state: &AppState, frame: &mut Frame) {
         Line::raw(roster.limit_summary.clone()),
         Line::raw(""),
         Line::styled(
-            format!("Enrolled ({}):", roster.enrolled.len()),
+            enrolled_hdr,
             Style::default()
                 .fg(state.theme.enrolled)
                 .add_modifier(Modifier::BOLD),
@@ -397,7 +441,7 @@ pub fn render_roster_modal(state: &AppState, frame: &mut Frame) {
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        format!("Queue ({}):", roster.queued.len()),
+        queued_hdr,
         Style::default()
             .fg(state.theme.enqueued)
             .add_modifier(Modifier::BOLD),

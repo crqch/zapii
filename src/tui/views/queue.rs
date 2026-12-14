@@ -102,7 +102,7 @@ pub fn render_queue(state: &AppState, frame: &mut Frame, area: Rect) {
                 };
                 let countdown = match a.resolved_target_time {
                     Some(dt) if dt > now && a.status.is_pending() => format_countdown(dt - now),
-                    Some(_) if a.status.is_pending() => "DUE".to_string(),
+                    Some(_) if a.status.is_pending() => state.i18n.t_owned("queue.status_due"),
                     _ => "-".to_string(),
                 };
                 let status_label = match a.status {

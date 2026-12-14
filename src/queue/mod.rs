@@ -20,6 +20,17 @@ use crate::storage::db::{
     TriggerKind,
 };
 
+#[derive(Debug, Clone)]
+pub struct StageActionParams<'a> {
+    pub action_type: ActionType,
+    pub group: Option<&'a GroupJson>,
+    pub group_id: i64,
+    pub course_id: Option<i64>,
+    pub priority: u8,
+    pub trigger: TriggerKind,
+    pub chain_id: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct QueueManager {
     client: Arc<ZapisyClient>,
@@ -93,17 +104,17 @@ impl QueueManager {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn stage_action(
-        &self,
-        action_type: ActionType,
-        group: Option<&GroupJson>,
-        group_id: i64,
-        course_id: Option<i64>,
-        priority: u8,
-        trigger: TriggerKind,
-        chain_id: Option<String>,
-    ) -> anyhow::Result<i64> {
+    pub fn stage_action(&self, params: StageActionParams<'_>) -> anyhow::Result<i64> {
+        let StageActionParams {
+            action_type,
+            group,
+            group_id,
+            course_id,
+            priority,
+            trigger,
+            chain_id,
+        } = params;
+
         let resolved_target_time = match &trigger {
             TriggerKind::AutoOpeningTime => self.resolve_opening_time(group_id),
             TriggerKind::AtTime(dt) => Some(*dt),
@@ -167,15 +178,15 @@ impl QueueManager {
         for (idx, &gid) in group_ids.iter().enumerate() {
             let priority = 10i32.saturating_sub(idx as i32).max(1) as u8;
             let group = groups_map.get(&gid);
-            let id = self.stage_action(
-                ActionType::Enqueue,
+            let id = self.stage_action(StageActionParams {
+                action_type: ActionType::Enqueue,
                 group,
-                gid,
-                None,
+                group_id: gid,
+                course_id: None,
                 priority,
-                trigger.clone(),
-                Some(chain_id.clone()),
-            )?;
+                trigger: trigger.clone(),
+                chain_id: Some(chain_id.clone()),
+            })?;
             ids.push(id);
         }
         Ok(ids)

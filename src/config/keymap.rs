@@ -392,9 +392,6 @@ impl KeyTrie {
             }
         }
         if let Some(action) = node.action {
-            if node.children.is_empty() {
-                return ResolveResult::Matched(action);
-            }
             return ResolveResult::Matched(action);
         }
         if !node.children.is_empty() {

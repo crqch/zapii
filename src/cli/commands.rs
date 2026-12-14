@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -10,7 +9,7 @@ use tokio::sync::watch;
 
 use crate::api::client::{ApiError, ZapisyClient};
 use crate::api::export::{groups_to_csv, groups_to_ics};
-use crate::api::models::{CourseListItem, GroupJson, PrototypeAction, StudentProfile};
+use crate::api::models::{CourseListItem, PrototypeAction, StudentProfile};
 use crate::auth::AuthService;
 use crate::cli::{
     AuthSubcommand, Cli, Commands, ConfigSubcommand, CoursesSubcommand, GroupsSubcommand,
@@ -18,7 +17,7 @@ use crate::cli::{
 };
 use crate::config::{AppPaths, AuthMethod, Config};
 use crate::i18n::I18n;
-use crate::queue::QueueManager;
+use crate::queue::{QueueManager, StageActionParams};
 use crate::storage::db::{ActionType, Database, TriggerKind};
 
 pub struct AppRuntime {
@@ -31,6 +30,17 @@ pub struct AppRuntime {
     pub queue: QueueManager,
 }
 
+pub fn write_completions(shell: clap_complete::Shell) -> anyhow::Result<()> {
+    let mut app = Cli::command();
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut app, "zapii", &mut buf);
+    match io::stdout().write_all(&buf) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
     let json_mode = cli.json;
     let Some(cmd) = cli.command else {
@@ -39,11 +49,7 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
 
     match cmd {
         Commands::Tui => Ok(()),
-        Commands::Completions { shell } => {
-            let mut app = Cli::command();
-            clap_complete::generate(shell, &mut app, "zapii", &mut io::stdout());
-            Ok(())
-        }
+        Commands::Completions { shell } => write_completions(shell),
         Commands::Config(cfg_args) => match cfg_args.action {
             ConfigSubcommand::Path => {
                 if json_mode {
@@ -434,15 +440,15 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
                     }
                     Err(ApiError::Forbidden(_)) if e_args.stage_if_closed => {
                         let cached = rt.db.load_group_cached(gid).ok().flatten();
-                        let action_id = rt.queue.stage_action(
-                            ActionType::Enqueue,
-                            cached.as_ref(),
-                            gid,
-                            None,
-                            e_args.priority,
-                            TriggerKind::AutoOpeningTime,
-                            None,
-                        )?;
+                        let action_id = rt.queue.stage_action(StageActionParams {
+                            action_type: ActionType::Enqueue,
+                            group: cached.as_ref(),
+                            group_id: gid,
+                            course_id: None,
+                            priority: e_args.priority,
+                            trigger: TriggerKind::AutoOpeningTime,
+                            chain_id: None,
+                        })?;
                         if !json_mode {
                             println!(
                                 "{}",
@@ -738,15 +744,15 @@ async fn handle_queue(
                 let mut out = Vec::new();
                 for gid in group_ids {
                     let g = groups_map.get(&gid);
-                    let id = rt.queue.stage_action(
+                    let id = rt.queue.stage_action(StageActionParams {
                         action_type,
-                        g,
-                        gid,
-                        None,
+                        group: g,
+                        group_id: gid,
+                        course_id: None,
                         priority,
-                        trigger.clone(),
-                        None,
-                    )?;
+                        trigger: trigger.clone(),
+                        chain_id: None,
+                    })?;
                     out.push(id);
                 }
                 out
@@ -1027,6 +1033,3 @@ fn prompt_line(prompt: &str) -> anyhow::Result<String> {
     io::stdin().read_line(&mut buf)?;
     Ok(buf.trim().to_string())
 }
-
-#[allow(dead_code)]
-fn _keep_hashmap_import_clean(_: HashMap<i64, GroupJson>) {}

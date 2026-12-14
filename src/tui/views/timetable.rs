@@ -204,7 +204,7 @@ pub fn render_timetable(state: &AppState, frame: &mut Frame, area: Rect) {
                 g.total_limit()
             )),
             Line::styled(
-                "j/k move · e enqueue/stage · x dequeue · p unpin/pin · P priority · s toggle prototype · Enter roster",
+                state.i18n.t("timetable.detail_hints"),
                 Style::default().fg(state.theme.muted),
             ),
         ]

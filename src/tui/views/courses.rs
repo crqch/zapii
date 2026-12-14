@@ -146,7 +146,7 @@ fn render_course_right_pane(state: &AppState, frame: &mut Frame, area: Rect) {
             ects_str
         )),
         Line::styled(
-            "Enter/l focus groups · h back · S syllabus · f filters · v visual chain · e enqueue/stage",
+            state.i18n.t("courses.detail_hints"),
             Style::default().fg(state.theme.muted),
         ),
     ];

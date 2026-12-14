@@ -106,13 +106,6 @@ impl ActionStatus {
             Self::Draft | Self::Armed | Self::Warming | Self::Firing
         )
     }
-
-    pub fn is_active_stage(self) -> bool {
-        matches!(
-            self,
-            Self::Draft | Self::Armed | Self::Warming | Self::Firing
-        )
-    }
 }
 
 #[derive(Debug, Clone)]

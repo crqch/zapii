@@ -30,6 +30,7 @@ use crate::auth::store::PersistedSession;
 use crate::cli::commands::AppRuntime;
 use crate::config::Config;
 use crate::queue::model::QueueEvent;
+use crate::queue::StageActionParams;
 use crate::storage::db::{ActionLogEntry, QueuedActionRecord, TriggerKind};
 use crate::tui::app::{AppState, Mode, SideEffect, Tab};
 use crate::tui::components::{
@@ -546,15 +547,15 @@ fn spawn_side_effect(
             priority,
         } => {
             let group = state.groups_by_id.get(&group_id);
-            match rt.queue.stage_action(
+            match rt.queue.stage_action(StageActionParams {
                 action_type,
                 group,
                 group_id,
                 course_id,
                 priority,
-                TriggerKind::AutoOpeningTime,
-                None,
-            ) {
+                trigger: TriggerKind::AutoOpeningTime,
+                chain_id: None,
+            }) {
                 Ok(_) => {
                     state.queued_actions = rt.queue.list_actions().unwrap_or_default();
                     state.action_logs = rt.queue.list_logs(30).unwrap_or_default();

@@ -17,7 +17,7 @@ use zapii::config::{AuthMethod, AutomationConfig};
 use zapii::queue::model::ValidationWarning;
 use zapii::queue::scheduler::SchedulerClock;
 use zapii::queue::validator::validate_queue;
-use zapii::queue::QueueManager;
+use zapii::queue::{QueueManager, StageActionParams};
 use zapii::storage::db::{ActionStatus, ActionType, Database, QueuedActionRecord, TriggerKind};
 
 fn sample_group(id: i64, day: u8, start: &str, end: &str, enrolled: bool, auto: bool) -> GroupJson {
@@ -261,15 +261,15 @@ async fn scheduler_fires_on_opening_retries_403_and_sets_priority() {
 
     let g = sample_group(5001, 1, "10:15:00", "12:00:00", false, false);
     let action_id = qm
-        .stage_action(
-            ActionType::Enqueue,
-            Some(&g),
-            5001,
-            Some(99),
-            9,
-            TriggerKind::AtTime(open_at),
-            None,
-        )
+        .stage_action(StageActionParams {
+            action_type: ActionType::Enqueue,
+            group: Some(&g),
+            group_id: 5001,
+            course_id: Some(99),
+            priority: 9,
+            trigger: TriggerKind::AtTime(open_at),
+            chain_id: None,
+        })
         .unwrap();
     qm.arm().unwrap();
 
