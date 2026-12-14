@@ -1,0 +1,1032 @@
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::sync::Arc;
+
+use anyhow::{bail, Context};
+use chrono::{DateTime, Utc};
+use clap::CommandFactory;
+use serde_json::json;
+use tokio::sync::watch;
+
+use crate::api::client::{ApiError, ZapisyClient};
+use crate::api::export::{groups_to_csv, groups_to_ics};
+use crate::api::models::{CourseListItem, GroupJson, PrototypeAction, StudentProfile};
+use crate::auth::AuthService;
+use crate::cli::{
+    AuthSubcommand, Cli, Commands, ConfigSubcommand, CoursesSubcommand, GroupsSubcommand,
+    NotificationsSubcommand, QueueSubcommand,
+};
+use crate::config::{AppPaths, AuthMethod, Config};
+use crate::i18n::I18n;
+use crate::queue::QueueManager;
+use crate::storage::db::{ActionType, Database, TriggerKind};
+
+pub struct AppRuntime {
+    pub paths: AppPaths,
+    pub config: Config,
+    pub i18n: I18n,
+    pub client: Arc<ZapisyClient>,
+    pub auth: AuthService,
+    pub db: Arc<Database>,
+    pub queue: QueueManager,
+}
+
+pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
+    let json_mode = cli.json;
+    let Some(cmd) = cli.command else {
+        return Ok(());
+    };
+
+    match cmd {
+        Commands::Tui => Ok(()),
+        Commands::Completions { shell } => {
+            let mut app = Cli::command();
+            clap_complete::generate(shell, &mut app, "zapii", &mut io::stdout());
+            Ok(())
+        }
+        Commands::Config(cfg_args) => match cfg_args.action {
+            ConfigSubcommand::Path => {
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "config_file": rt.paths.config_file,
+                            "db_file": rt.paths.db_file,
+                            "log_dir": rt.paths.log_dir,
+                            "locales_dir": rt.paths.locales_dir,
+                        }))?
+                    );
+                } else {
+                    println!("config:  {}", rt.paths.config_file.display());
+                    println!("db:      {}", rt.paths.db_file.display());
+                    println!("logs:    {}", rt.paths.log_dir.display());
+                    println!("locales: {}", rt.paths.locales_dir.display());
+                }
+                Ok(())
+            }
+            ConfigSubcommand::Init { force } => {
+                if force {
+                    rt.config.write_default_force(&rt.paths)?;
+                } else {
+                    rt.config.write_default_if_missing(&rt.paths)?;
+                }
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "saved": rt.paths.config_file,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        rt.i18n.tf(
+                            "cli.saved_config",
+                            &[("path", &rt.paths.config_file.display().to_string())]
+                        )
+                    );
+                }
+                Ok(())
+            }
+        },
+        Commands::Auth(auth_args) => handle_auth(auth_args.action, rt, json_mode).await,
+        Commands::Profile => {
+            let profile = rt.client.fetch_profile().await?;
+            let _ = rt.db.save_profile_cache(&profile);
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&profile)?);
+            } else {
+                print_profile(&profile, &rt.i18n);
+            }
+            Ok(())
+        }
+        Commands::Courses(c_args) => match c_args.action {
+            CoursesSubcommand::List {
+                search,
+                tag,
+                effect,
+                course_type,
+                first_year,
+                refresh,
+            } => {
+                let (mut courses, filters) = if !refresh {
+                    let cached = rt.db.load_courses_cache().unwrap_or_default();
+                    let f = rt.db.load_filters_cache().ok().flatten();
+                    if !cached.is_empty() && f.is_some() {
+                        (cached, f.unwrap_or_default())
+                    } else {
+                        sync_prototype_to_cache(rt).await?
+                    }
+                } else {
+                    sync_prototype_to_cache(rt).await?
+                };
+
+                if let Some(q) = &search {
+                    let ql = q.to_ascii_lowercase();
+                    courses.retain(|c| c.name.to_ascii_lowercase().contains(&ql));
+                }
+                if first_year {
+                    courses.retain(|c| c.recommended_for_first_year);
+                }
+                if let Some(t) = &tag {
+                    let tl = t.to_ascii_lowercase();
+                    let matching_ids: Vec<i64> = filters
+                        .all_tags
+                        .iter()
+                        .filter(|(_, name)| name.to_ascii_lowercase().contains(&tl))
+                        .map(|(&id, _)| id)
+                        .collect();
+                    courses.retain(|c| c.tags.iter().any(|id| matching_ids.contains(id)));
+                }
+                if let Some(ef) = &effect {
+                    let efl = ef.to_ascii_lowercase();
+                    let matching_ids: Vec<i64> = filters
+                        .all_effects
+                        .iter()
+                        .filter(|(_, name)| name.to_ascii_lowercase().contains(&efl))
+                        .map(|(&id, _)| id)
+                        .collect();
+                    courses.retain(|c| c.effects.iter().any(|id| matching_ids.contains(id)));
+                }
+                if let Some(ct) = &course_type {
+                    let ctl = ct.to_ascii_lowercase();
+                    let matching_ids: Vec<i64> = filters
+                        .all_types
+                        .iter()
+                        .filter(|(_, name)| name.to_ascii_lowercase().contains(&ctl))
+                        .map(|(&id, _)| id)
+                        .collect();
+                    courses.retain(|c| {
+                        c.course_type
+                            .map(|id| matching_ids.contains(&id))
+                            .unwrap_or(false)
+                    });
+                }
+
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&courses)?);
+                } else {
+                    for c in &courses {
+                        let owner = c
+                            .owner
+                            .and_then(|id| filters.owner_name(id))
+                            .unwrap_or_else(|| "-".to_string());
+                        let ects = c
+                            .points
+                            .map(|p| format!("{p} ECTS"))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!("[{:>4}] {:<48} | {:<24} | {}", c.id, c.name, owner, ects);
+                    }
+                }
+                Ok(())
+            }
+            CoursesSubcommand::Show { target } => {
+                if let Ok(cid) = target.parse::<i64>() {
+                    let groups = rt.client.fetch_course_groups(cid).await?;
+                    let _ = rt.db.upsert_groups_cache(Some(cid), &groups);
+                    let slug = groups
+                        .first()
+                        .and_then(|g| g.course.slug())
+                        .map(ToString::to_string);
+                    let detail = if let Some(s) = slug {
+                        let d = rt.client.fetch_course_detail(&s).await.ok();
+                        if let Some(ref det) = d {
+                            let _ = rt.db.update_course_metadata(cid, det.points, Some(&s));
+                        }
+                        d
+                    } else {
+                        None
+                    };
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "course_id": cid,
+                                "detail": detail,
+                                "groups": groups,
+                            }))?
+                        );
+                    } else {
+                        if let Some(ref d) = detail {
+                            println!(
+                                "{} ({}) — {} ECTS",
+                                d.name,
+                                d.semester_short.as_deref().unwrap_or(""),
+                                d.points
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|| "?".into())
+                            );
+                            if !d.description.is_empty() {
+                                println!("\n{}\n", d.description);
+                            }
+                        }
+                        for g in &groups {
+                            let terms = g.display_terms(|d| rt.i18n.weekday_short(d).to_string());
+                            println!(
+                                "#{:<6} {:<12} {:<24} {:>2}/{:<2} | {}",
+                                g.id,
+                                g.group_type,
+                                g.teacher.name,
+                                g.num_enrolled,
+                                g.total_limit(),
+                                terms
+                            );
+                        }
+                    }
+                } else {
+                    let detail = rt.client.fetch_course_detail(&target).await?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&detail)?);
+                    } else {
+                        println!(
+                            "{} — {} ECTS",
+                            detail.name,
+                            detail
+                                .points
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "?".into())
+                        );
+                        if !detail.description.is_empty() {
+                            println!("\n{}", detail.description);
+                        }
+                        for ge in &detail.groups_extra {
+                            println!(
+                                "Group #{}: {}/queued {} (prio={:?})",
+                                ge.group_id, ge.num_enrolled, ge.num_enqueued, ge.priority
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+        },
+        Commands::Groups(g_args) => match g_args.action {
+            GroupsSubcommand::Show { group_id, roster } => {
+                if roster {
+                    let r = rt.client.fetch_group_roster(group_id).await?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&r)?);
+                    } else {
+                        println!("{} — {}", r.course_name, r.group_title);
+                        println!("{} | {}", r.terms_text, r.limit_summary);
+                        println!(
+                            "\n{}:",
+                            rt.i18n.tf(
+                                "courses.roster_enrolled",
+                                &[("count", &r.enrolled.len().to_string()), ("limit", "?")]
+                            )
+                        );
+                        for (i, s) in r.enrolled.iter().enumerate() {
+                            println!("  {:>2}. {} ({})", i + 1, s.full_name(), s.album);
+                        }
+                        if !r.queued.is_empty() {
+                            println!("\nQueue ({}):", r.queued.len());
+                            for (i, s) in r.queued.iter().enumerate() {
+                                println!("  {:>2}. {} ({})", i + 1, s.full_name(), s.album);
+                            }
+                        }
+                    }
+                } else {
+                    let updated = rt.client.update_groups(&[group_id]).await?;
+                    let _ = rt.db.upsert_groups_cache(None, &updated);
+                    let group = updated
+                        .into_iter()
+                        .find(|g| g.id == group_id)
+                        .context("Group not returned by server")?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&group)?);
+                    } else {
+                        let terms = group.display_terms(|d| rt.i18n.weekday_short(d).to_string());
+                        println!(
+                            "#{} {} ({}) — {}",
+                            group.id, group.course.name, group.group_type, group.teacher.name
+                        );
+                        println!(
+                            "Terms: {terms} | Enrolled: {}/{} | can_enqueue={} | enrolled={} | enqueued={}",
+                            group.num_enrolled,
+                            group.total_limit(),
+                            group.can_enqueue,
+                            group.is_enrolled,
+                            group.is_enqueued
+                        );
+                    }
+                }
+                Ok(())
+            }
+        },
+        Commands::Timetable(t_args) => {
+            if t_args.official_csv {
+                let csv = rt.client.fetch_calendar_csv().await?;
+                if let Some(path) = t_args.export_csv {
+                    std::fs::write(&path, csv)?;
+                    println!(
+                        "{}",
+                        rt.i18n.tf(
+                            "timetable.exported_csv",
+                            &[("path", &path.display().to_string())]
+                        )
+                    );
+                } else {
+                    print!("{csv}");
+                }
+                return Ok(());
+            }
+
+            let (groups, total_ects, semester_name) = if t_args.prototype {
+                let proto = rt.client.fetch_prototype().await?;
+                let _ = rt.db.save_courses_cache(&proto.courses);
+                let _ = rt.db.save_filters_cache(&proto.filters);
+                let _ = rt.db.upsert_groups_cache(None, &proto.groups);
+                (
+                    proto.groups,
+                    None,
+                    Some(rt.i18n.t_owned("timetable.prototype_mode")),
+                )
+            } else {
+                let tt = rt.client.fetch_timetable(t_args.semester).await?;
+                let _ = rt.db.upsert_groups_cache(None, &tt.groups);
+                (tt.groups, tt.total_ects, tt.current_semester)
+            };
+
+            if let Some(path) = t_args.export_ics {
+                let ics = groups_to_ics(&groups, None);
+                std::fs::write(&path, ics)?;
+                if !json_mode {
+                    println!(
+                        "{}",
+                        rt.i18n.tf(
+                            "timetable.exported_ics",
+                            &[("path", &path.display().to_string())]
+                        )
+                    );
+                }
+                return Ok(());
+            }
+            if let Some(path) = t_args.export_csv {
+                let csv = groups_to_csv(&groups);
+                std::fs::write(&path, csv)?;
+                if !json_mode {
+                    println!(
+                        "{}",
+                        rt.i18n.tf(
+                            "timetable.exported_csv",
+                            &[("path", &path.display().to_string())]
+                        )
+                    );
+                }
+                return Ok(());
+            }
+
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "semester": semester_name,
+                        "total_ects": total_ects,
+                        "groups": groups,
+                    }))?
+                );
+            } else {
+                if let Some(sem) = semester_name {
+                    println!("=== {sem} ===");
+                }
+                if let Some(ects) = total_ects {
+                    println!("ECTS: {ects}");
+                }
+                for g in &groups {
+                    let status = if g.is_enrolled {
+                        rt.i18n.t("status.enrolled")
+                    } else if g.is_enqueued {
+                        rt.i18n.t("status.enqueued")
+                    } else if g.is_pinned {
+                        rt.i18n.t("status.pinned")
+                    } else {
+                        "-"
+                    };
+                    let terms = g.display_terms(|d| rt.i18n.weekday_short(d).to_string());
+                    println!(
+                        "[#{:<5}] {:<10} | {:<32} | {:<20} | {}",
+                        g.id, status, g.course.name, g.group_type, terms
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Enroll(e_args) => {
+            let mut results = Vec::new();
+            for gid in e_args.group_ids {
+                match rt
+                    .client
+                    .prototype_action(gid, PrototypeAction::Enqueue)
+                    .await
+                {
+                    Ok(()) => {
+                        if e_args.priority != 5 {
+                            let _ = rt.client.set_queue_priority(gid, e_args.priority).await;
+                        }
+                        if !json_mode {
+                            println!(
+                                "{}",
+                                rt.i18n.tf("cli.enqueued_ok", &[("id", &gid.to_string())])
+                            );
+                        }
+                        results.push(json!({"group_id": gid, "status": "enqueued"}));
+                    }
+                    Err(ApiError::Forbidden(_)) if e_args.stage_if_closed => {
+                        let cached = rt.db.load_group_cached(gid).ok().flatten();
+                        let action_id = rt.queue.stage_action(
+                            ActionType::Enqueue,
+                            cached.as_ref(),
+                            gid,
+                            None,
+                            e_args.priority,
+                            TriggerKind::AutoOpeningTime,
+                            None,
+                        )?;
+                        if !json_mode {
+                            println!(
+                                "{}",
+                                rt.i18n.tf(
+                                    "cli.staged_closed",
+                                    &[
+                                        ("id", &gid.to_string()),
+                                        ("action_id", &action_id.to_string())
+                                    ]
+                                )
+                            );
+                        }
+                        results.push(json!({
+                            "group_id": gid,
+                            "status": "staged",
+                            "action_id": action_id
+                        }));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            }
+            Ok(())
+        }
+        Commands::Unenroll(u_args) => {
+            let mut results = Vec::new();
+            for gid in u_args.group_ids {
+                rt.client
+                    .prototype_action(gid, PrototypeAction::Dequeue)
+                    .await?;
+                if !json_mode {
+                    println!(
+                        "{}",
+                        rt.i18n.tf("cli.dequeued_ok", &[("id", &gid.to_string())])
+                    );
+                }
+                results.push(json!({"group_id": gid, "status": "dequeued"}));
+            }
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            }
+            Ok(())
+        }
+        Commands::Pin { group_id } => {
+            rt.client
+                .prototype_action(group_id, PrototypeAction::Pin)
+                .await?;
+            if json_mode {
+                println!("{}", json!({"group_id": group_id, "pinned": true}));
+            } else {
+                println!(
+                    "{}",
+                    rt.i18n
+                        .tf("cli.pinned_ok", &[("id", &group_id.to_string())])
+                );
+            }
+            Ok(())
+        }
+        Commands::Unpin { group_id } => {
+            rt.client
+                .prototype_action(group_id, PrototypeAction::Unpin)
+                .await?;
+            if json_mode {
+                println!("{}", json!({"group_id": group_id, "pinned": false}));
+            } else {
+                println!(
+                    "{}",
+                    rt.i18n
+                        .tf("cli.unpinned_ok", &[("id", &group_id.to_string())])
+                );
+            }
+            Ok(())
+        }
+        Commands::Priority { group_id, priority } => {
+            rt.client.set_queue_priority(group_id, priority).await?;
+            if json_mode {
+                println!("{}", json!({"group_id": group_id, "priority": priority}));
+            } else {
+                println!(
+                    "{}",
+                    rt.i18n.tf(
+                        "cli.priority_ok",
+                        &[
+                            ("id", &group_id.to_string()),
+                            ("prio", &priority.to_string())
+                        ]
+                    )
+                );
+            }
+            Ok(())
+        }
+        Commands::Queue(q_args) => handle_queue(q_args.action, rt, json_mode).await,
+        Commands::Notifications(n_args) => {
+            let sub = n_args.action.unwrap_or(NotificationsSubcommand::List);
+            match sub {
+                NotificationsSubcommand::List => {
+                    let list = rt.client.fetch_notifications().await?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else if list.is_empty() {
+                        println!("{}", rt.i18n.t("inbox.empty_notifications"));
+                    } else {
+                        for n in list {
+                            println!("[{}] ({}) {}", n.id, n.issued_on, n.description);
+                        }
+                    }
+                }
+                NotificationsSubcommand::Delete { uuid } => {
+                    let list = rt.client.delete_notification(&uuid).await?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        println!("{}", rt.i18n.t("inbox.deleted_notification"));
+                    }
+                }
+                NotificationsSubcommand::Clear => {
+                    let list = rt.client.delete_all_notifications().await?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        println!("{}", rt.i18n.t("inbox.cleared_notifications"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Commands::News(n_args) => {
+            let page = rt
+                .client
+                .fetch_news(n_args.page, n_args.search.as_deref())
+                .await?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                for item in page.items {
+                    println!("=== {} ===", item.title);
+                    println!("{} · {}", item.date, item.author);
+                    println!("{}\n", item.body);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_auth(sub: AuthSubcommand, rt: &AppRuntime, json_mode: bool) -> anyhow::Result<()> {
+    match sub {
+        AuthSubcommand::Login {
+            method,
+            username,
+            remember,
+        } => {
+            let m: AuthMethod = method.map(Into::into).unwrap_or(rt.config.auth.method);
+            let remember = remember || rt.config.auth.auto_relogin;
+            let (user, secret) = match m {
+                AuthMethod::Cookie => {
+                    let cookie = rpassword::prompt_password("sessionid: ")?;
+                    (username.unwrap_or_default(), cookie)
+                }
+                AuthMethod::Usos | AuthMethod::Django => {
+                    let u = match username {
+                        Some(u) => u,
+                        None => prompt_line(&format!("{}: ", rt.i18n.t("auth.username_label")))?,
+                    };
+                    let p = rpassword::prompt_password(format!(
+                        "{}: ",
+                        rt.i18n.t("auth.password_label")
+                    ))?;
+                    (u, p)
+                }
+            };
+
+            let sess = rt
+                .auth
+                .login_with_credentials(m, &user, &secret, remember)
+                .await?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&sess)?);
+            } else {
+                println!(
+                    "{}",
+                    rt.i18n.tf(
+                        "auth.login_success",
+                        &[("user", sess.username.as_deref().unwrap_or(&user))]
+                    )
+                );
+            }
+            Ok(())
+        }
+        AuthSubcommand::ImportCookie {
+            sessionid,
+            csrftoken,
+        } => {
+            let sid = match sessionid {
+                Some(s) => s,
+                None => rpassword::prompt_password("sessionid: ")?,
+            };
+            let sess = rt.auth.import_cookie(&sid, csrftoken.as_deref()).await?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&sess)?);
+            } else {
+                println!("{}", rt.i18n.t("auth.cookie_imported"));
+            }
+            Ok(())
+        }
+        AuthSubcommand::Status { offline } => {
+            let saved = rt.auth.store().load_session().ok().flatten();
+            let (live_valid, current_sess) = if offline || saved.is_none() {
+                (None, saved)
+            } else {
+                match rt.auth.verify_and_update().await {
+                    Ok(s) => (Some(true), Some(s)),
+                    Err(_) => (Some(false), saved),
+                }
+            };
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "authenticated": current_sess.is_some(),
+                        "live_valid": live_valid,
+                        "clock_offset_ms": rt.client.clock_offset_ms(),
+                        "session": current_sess,
+                    }))?
+                );
+            } else if let Some(s) = current_sess {
+                println!(
+                    "{}",
+                    rt.i18n.tf(
+                        "auth.login_success",
+                        &[("user", s.username.as_deref().unwrap_or("unknown"))]
+                    )
+                );
+                println!("Method: {}", s.auth_method);
+                println!(
+                    "Estimated expiry: {}",
+                    StudentProfile::format_warsaw(s.estimated_expiry())
+                );
+                if let Some(valid) = live_valid {
+                    println!(
+                        "{}",
+                        if valid {
+                            rt.i18n.t("auth.status_valid")
+                        } else {
+                            rt.i18n.t("auth.status_invalid")
+                        }
+                    );
+                }
+            } else {
+                println!("{}", rt.i18n.t("status.unauthenticated"));
+            }
+            Ok(())
+        }
+        AuthSubcommand::Logout => {
+            rt.auth.logout().await;
+            if json_mode {
+                println!("{}", json!({"logged_out": true}));
+            } else {
+                println!("{}", rt.i18n.t("auth.logout_success"));
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_queue(
+    sub: QueueSubcommand,
+    rt: &AppRuntime,
+    json_mode: bool,
+) -> anyhow::Result<()> {
+    match sub {
+        QueueSubcommand::Add {
+            group_ids,
+            priority,
+            at,
+            chain,
+            dequeue,
+        } => {
+            let trigger = parse_trigger_arg(&at)?;
+            let groups_map = rt.db.load_groups_cache().unwrap_or_default();
+            let action_type = if dequeue {
+                ActionType::Dequeue
+            } else {
+                ActionType::Enqueue
+            };
+
+            let ids = if chain && !dequeue && group_ids.len() > 1 {
+                rt.queue
+                    .stage_preference_chain(&group_ids, &groups_map, trigger)?
+            } else {
+                let mut out = Vec::new();
+                for gid in group_ids {
+                    let g = groups_map.get(&gid);
+                    let id = rt.queue.stage_action(
+                        action_type,
+                        g,
+                        gid,
+                        None,
+                        priority,
+                        trigger.clone(),
+                        None,
+                    )?;
+                    out.push(id);
+                }
+                out
+            };
+
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"added_ids": ids}))?
+                );
+            } else {
+                println!("Staged action IDs: {:?}", ids);
+            }
+            Ok(())
+        }
+        QueueSubcommand::List => {
+            let items = rt.queue.list_actions()?;
+            let armed = rt.queue.is_armed();
+            if json_mode {
+                let mapped: Vec<_> = items
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "id": a.id,
+                            "action": a.action_type.as_str(),
+                            "group_id": a.group_id,
+                            "course_name": a.course_name,
+                            "group_label": a.group_label,
+                            "priority": a.priority,
+                            "chain_id": a.chain_id,
+                            "target_time": a.resolved_target_time,
+                            "status": a.status.as_str(),
+                            "attempts": a.attempts,
+                            "last_error": a.last_error,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"armed": armed, "actions": mapped}))?
+                );
+            } else {
+                println!(
+                    "Queue status: {}",
+                    if armed {
+                        rt.i18n.t("status.armed")
+                    } else {
+                        rt.i18n.t("status.disarmed")
+                    }
+                );
+                for a in items {
+                    let t = a
+                        .resolved_target_time
+                        .map(StudentProfile::format_warsaw)
+                        .unwrap_or_else(|| "when-open".to_string());
+                    println!(
+                        "#{:<3} [{:<8}] {:<7} group={:<6} prio={:<2} | {} | {}",
+                        a.id,
+                        a.status.as_str(),
+                        a.action_type.as_str(),
+                        a.group_id,
+                        a.priority,
+                        t,
+                        a.course_name
+                    );
+                }
+            }
+            Ok(())
+        }
+        QueueSubcommand::Rm { action_id } => {
+            let removed = rt.queue.remove_action(action_id)?;
+            if json_mode {
+                println!("{}", json!({"removed": removed, "id": action_id}));
+            } else if removed {
+                println!(
+                    "{}",
+                    rt.i18n
+                        .tf("queue.removed_toast", &[("id", &action_id.to_string())])
+                );
+            } else {
+                bail!("Action #{action_id} not found");
+            }
+            Ok(())
+        }
+        QueueSubcommand::Clear => {
+            let count = rt.queue.clear_actions()?;
+            if json_mode {
+                println!("{}", json!({"cleared": count}));
+            } else {
+                println!("Cleared {count} actions");
+            }
+            Ok(())
+        }
+        QueueSubcommand::Arm => {
+            let count = rt.queue.arm()?;
+            if json_mode {
+                println!("{}", json!({"armed": true, "activated_drafts": count}));
+            } else {
+                println!("{}", rt.i18n.t("queue.armed_toast"));
+            }
+            Ok(())
+        }
+        QueueSubcommand::Disarm => {
+            let count = rt.queue.disarm()?;
+            if json_mode {
+                println!("{}", json!({"armed": false, "paused_actions": count}));
+            } else {
+                println!("{}", rt.i18n.t("queue.disarmed_toast"));
+            }
+            Ok(())
+        }
+        QueueSubcommand::Check => {
+            let sess = rt.auth.store().load_session().ok().flatten();
+            let report = rt.queue.validate(sess.as_ref());
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}",
+                    rt.i18n.tf(
+                        "queue.ects_budget",
+                        &[
+                            ("current", &report.current_ects.to_string()),
+                            ("staged", &report.staged_added_ects.to_string()),
+                            ("total", &report.projected_total_ects.to_string()),
+                            ("limit", &report.ects_limit.to_string()),
+                        ]
+                    )
+                );
+                let msgs = report.format_warnings(&rt.i18n);
+                if msgs.is_empty() {
+                    println!("{}", rt.i18n.t("queue.no_warnings"));
+                } else {
+                    for w in msgs {
+                        println!("! {w}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        QueueSubcommand::Logs { limit } => {
+            let logs = rt.queue.list_logs(limit)?;
+            if json_mode {
+                let mapped: Vec<_> = logs
+                    .iter()
+                    .map(|l| {
+                        json!({
+                            "id": l.id,
+                            "action_id": l.action_id,
+                            "timestamp": l.timestamp,
+                            "level": l.level,
+                            "message": l.message,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&mapped)?);
+            } else {
+                for l in logs {
+                    println!(
+                        "{} [{}] {}",
+                        StudentProfile::format_warsaw(l.timestamp),
+                        l.level,
+                        l.message
+                    );
+                }
+            }
+            Ok(())
+        }
+        QueueSubcommand::Run { once } => {
+            if !rt.queue.is_armed() {
+                println!("{}", rt.i18n.t("queue.banner_disarmed"));
+            }
+            println!(
+                "{}",
+                rt.i18n.tf(
+                    "cli.daemon_started",
+                    &[("armed", &rt.queue.is_armed().to_string())]
+                )
+            );
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let ctrl_c_tx = shutdown_tx.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = ctrl_c_tx.send(true);
+            });
+            rt.queue.run_scheduler(shutdown_rx, once).await;
+            if once {
+                println!("{}", rt.i18n.t("cli.daemon_idle"));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub async fn sync_prototype_to_cache(
+    rt: &AppRuntime,
+) -> anyhow::Result<(Vec<CourseListItem>, crate::api::models::FilterData)> {
+    let proto = rt.client.fetch_prototype().await?;
+    rt.db.save_courses_cache(&proto.courses)?;
+    rt.db.save_filters_cache(&proto.filters)?;
+    rt.db.upsert_groups_cache(None, &proto.groups)?;
+    Ok((proto.courses, proto.filters))
+}
+
+fn parse_trigger_arg(raw: &str) -> anyhow::Result<TriggerKind> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm == "auto" {
+        return Ok(TriggerKind::AutoOpeningTime);
+    }
+    if norm == "when-open" || norm == "when_open" {
+        return Ok(TriggerKind::WhenOpen);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw.trim()) {
+        return Ok(TriggerKind::AtTime(dt.with_timezone(&Utc)));
+    }
+    bail!("Invalid --at value '{raw}'. Expected 'auto', 'when-open', or RFC3339 timestamp.")
+}
+
+fn print_profile(p: &StudentProfile, i18n: &I18n) {
+    println!("=== {} ===", i18n.t("profile.title"));
+    println!("{}: {}", i18n.t("profile.login_label"), p.username);
+    println!("{}: {}", i18n.t("profile.email_label"), p.email);
+    if let Some(prog) = &p.program {
+        println!("{}: {prog}", i18n.t("profile.program_label"));
+    }
+    if let Some(sem) = &p.current_semester {
+        println!("{}: {sem}", i18n.t("profile.current_semester"));
+    }
+    if let Some(ects) = p.prev_ects {
+        println!("{}: {ects}", i18n.t("profile.prev_ects"));
+    }
+    if let Some(t0) = p.t0_time {
+        println!(
+            "{}: {}",
+            i18n.t("profile.t0_label"),
+            StudentProfile::format_warsaw(t0)
+        );
+    }
+    if let Some(ab) = p.ects_limit_abolition {
+        println!(
+            "{}: {}",
+            i18n.t("profile.abolition_label"),
+            StudentProfile::format_warsaw(ab)
+        );
+    }
+    if let Some(end) = p.records_ending {
+        println!(
+            "{}: {}",
+            i18n.t("profile.unenroll_end_label"),
+            StudentProfile::format_warsaw(end)
+        );
+    }
+    if let Some(close) = p.records_closing {
+        println!(
+            "{}: {}",
+            i18n.t("profile.records_close_label"),
+            StudentProfile::format_warsaw(close)
+        );
+    }
+    if !p.group_opening_times.is_empty() {
+        println!("\n{}:", i18n.t("profile.opening_times_title"));
+        for g in &p.group_opening_times {
+            println!(
+                "  {} | #{:<5} {} — {}",
+                StudentProfile::format_warsaw(g.opening_time),
+                g.group_id,
+                g.course_name,
+                g.group_label
+            );
+        }
+    }
+}
+
+fn prompt_line(prompt: &str) -> anyhow::Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim().to_string())
+}
+
+#[allow(dead_code)]
+fn _keep_hashmap_import_clean(_: HashMap<i64, GroupJson>) {}
