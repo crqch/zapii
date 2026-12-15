@@ -15,14 +15,15 @@ use crate::cli::{
     AuthSubcommand, Cli, Commands, ConfigSubcommand, CoursesSubcommand, CreditsSubcommand,
     GroupsSubcommand, NotificationsSubcommand, PlanArgs, PlanSubcommand, QueueSubcommand,
 };
+use crate::config::theme::Theme;
 use crate::config::{AppPaths, AuthMethod, Config};
-use crate::i18n::I18n;
+use crate::i18n::{I18n, Locale};
 use crate::queue::{QueueManager, StageActionParams};
 use crate::storage::db::{ActionType, Database, NewManualCredit, TriggerKind};
 use crate::study::{
-    build_study_evaluation, load_known_semesters, merge_known_semesters, parse_manual_category,
-    sync_study_history, EvaluationScope, RequirementStatus, RequirementUnit, StudyEvalContext,
-    StudyEvaluation, StudyPlanId,
+    build_study_evaluation, merge_known_semesters, parse_manual_category, sync_study_history,
+    EvaluationScope, RequirementStatus, RequirementUnit, StudyEvalContext, StudyEvaluation,
+    StudyPlanId,
 };
 
 pub struct AppRuntime {
@@ -96,6 +97,73 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
                             &[("path", &rt.paths.config_file.display().to_string())]
                         )
                     );
+                }
+                Ok(())
+            }
+            ConfigSubcommand::Set { key, value } => {
+                match key.to_ascii_lowercase().as_str() {
+                    "theme" => {
+                        let canonical = Theme::find_preset(&value).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Unknown theme '{}'. Available: {}",
+                                value,
+                                Theme::available_presets().join(", ")
+                            )
+                        })?;
+                        rt.config.ui.theme = canonical.to_string();
+                        rt.config.save(&rt.paths)?;
+                        let _ = rt.db.set_kv("ui_theme", canonical);
+                        if json_mode {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "key": "theme",
+                                    "value": canonical,
+                                    "config": rt.paths.config_file,
+                                }))?
+                            );
+                        } else {
+                            println!(
+                                "theme = {canonical} (saved to {})",
+                                rt.paths.config_file.display()
+                            );
+                        }
+                    }
+                    "language" | "lang" | "locale" => {
+                        let stored = if value.eq_ignore_ascii_case("auto") {
+                            "auto".to_string()
+                        } else {
+                            let parsed = Locale::parse(&value).ok_or_else(|| {
+                                anyhow::anyhow!("Unknown locale '{}'. Use en, pl, or auto.", value)
+                            })?;
+                            parsed.as_code().to_string()
+                        };
+                        rt.config.general.language = stored.clone();
+                        rt.config.save(&rt.paths)?;
+                        if stored == "auto" {
+                            let _ = rt.db.delete_kv("ui_language");
+                        } else {
+                            let _ = rt.db.set_kv("ui_language", &stored);
+                        }
+                        if json_mode {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "key": "language",
+                                    "value": stored,
+                                    "config": rt.paths.config_file,
+                                }))?
+                            );
+                        } else {
+                            println!(
+                                "language = {stored} (saved to {})",
+                                rt.paths.config_file.display()
+                            );
+                        }
+                    }
+                    other => {
+                        bail!("Unsupported config key '{other}'. Supported keys: theme, language")
+                    }
                 }
                 Ok(())
             }
@@ -375,22 +443,26 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
         },
         Commands::Timetable(t_args) => {
             if t_args.list_semesters {
-                let mut known = load_known_semesters(&rt.db);
-                let tt = rt.client.fetch_timetable(t_args.semester).await?;
-                if !tt.semesters.is_empty() {
-                    known = merge_known_semesters(&rt.db, &tt.semesters);
-                }
+                let res = sync_study_history(&rt.client, &rt.db, false, false).await?;
+                let known = res.known_semesters;
                 let cached_history = rt.db.load_semester_history().unwrap_or_default();
+                let current_sem = rt
+                    .db
+                    .load_profile_cache()
+                    .ok()
+                    .flatten()
+                    .and_then(|p| p.current_semester)
+                    .or_else(|| known.first().map(|s| s.name.clone()));
                 if json_mode {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
-                            "current_semester": tt.current_semester,
+                            "current_semester": current_sem,
                             "semesters": known,
                         }))?
                     );
                 } else {
-                    if let Some(cur) = &tt.current_semester {
+                    if let Some(cur) = &current_sem {
                         println!("Current: {cur}");
                     }
                     for sem in &known {
@@ -496,8 +568,38 @@ pub async fn execute_cli(cli: Cli, rt: &mut AppRuntime) -> anyhow::Result<()> {
             } else {
                 let tt = rt.client.fetch_timetable(t_args.semester).await?;
                 let _ = rt.db.upsert_groups_cache(None, &tt.groups);
-                if !tt.semesters.is_empty() {
-                    let _ = merge_known_semesters(&rt.db, &tt.semesters);
+                let sem_name = tt.current_semester.clone().unwrap_or_else(|| {
+                    t_args
+                        .semester
+                        .map(|id| format!("Semester #{id}"))
+                        .unwrap_or_else(|| "Current".to_string())
+                });
+                let resolved_id = t_args.semester.or_else(|| {
+                    tt.semesters
+                        .iter()
+                        .find(|s| {
+                            crate::study::classifier::normalize_polish(&s.name)
+                                == crate::study::classifier::normalize_polish(&sem_name)
+                        })
+                        .map(|s| s.id)
+                });
+                let has_entries = !tt.courses.is_empty() || !tt.groups.is_empty();
+                if let Some(id) = resolved_id {
+                    let rec = crate::storage::db::SemesterHistoryRecord {
+                        semester_id: id,
+                        semester_name: sem_name.clone(),
+                        total_ects: tt.total_ects,
+                        courses: tt.courses.clone(),
+                    };
+                    let _ = rt.db.save_semester_history(&rec);
+                    if has_entries {
+                        let _ = merge_known_semesters(
+                            &rt.db,
+                            &[crate::api::models::SemesterRef { id, name: sem_name }],
+                        );
+                    } else {
+                        let _ = merge_known_semesters(&rt.db, &[]);
+                    }
                 }
                 (tt.groups, tt.total_ects, tt.current_semester)
             };

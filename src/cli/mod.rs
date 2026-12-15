@@ -298,6 +298,13 @@ pub enum ConfigSubcommand {
         #[arg(long)]
         force: bool,
     },
+    /// Set a persistent option in config.toml (theme, language)
+    Set {
+        /// Option name (theme | language)
+        key: String,
+        /// Option value (e.g. nord, catppuccin-mocha, en, pl, auto)
+        value: String,
+    },
 }
 
 #[derive(Debug, Args)]
