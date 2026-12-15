@@ -368,7 +368,7 @@ pub fn evaluate_study_plan(inputs: &StudyInputs<'_>) -> StudyEvaluation {
                 }
             }
             let tn = normalize_polish(t);
-            if tn == "praca zespolowa" || tn == "team_work" {
+            if crate::study::classifier::is_team_work_tag(t) {
                 is_team_work = true;
             }
             if tn == "english" || tn == "angielski" || tn == "en" {
@@ -760,16 +760,19 @@ fn build_zapisy_item(
                 .cloned()
         });
 
-    let tags: Vec<String> = if let Some(d) = detail {
-        d.tags.clone()
-    } else if let Some(c) = catalog {
-        c.tags
-            .iter()
-            .filter_map(|id| inputs.filters.all_tags.get(id).cloned())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let tags: Vec<String> = detail
+        .filter(|d| !d.tags.is_empty())
+        .map(|d| d.tags.clone())
+        .unwrap_or_else(|| {
+            catalog
+                .map(|c| {
+                    c.tags
+                        .iter()
+                        .filter_map(|id| inputs.filters.all_tags.get(id).cloned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
 
     let language = detail.and_then(|d| d.language.as_deref());
     let cls = classify_course(&resolved_name, course_type.as_deref(), &tags, language);
@@ -1622,4 +1625,209 @@ fn compute_semester_progress(
         meets_with_deficit: counted_ects_excl_thesis >= min_with_deficit,
         overdue_mandatory,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct CandidateCourse {
+    pub name: String,
+    pub category: CourseCategory,
+    pub ects: Option<i32>,
+    pub thematic_tags: Vec<ThematicTag>,
+    pub specialty_tags: Vec<SpecialtyTag>,
+    pub is_team_work: bool,
+    pub is_english: bool,
+    pub covers_unmet_tag: bool,
+}
+
+pub fn available_courses_for_requirement(
+    req: &RequirementResult,
+    eval: &StudyEvaluation,
+    courses_catalog: &[CourseListItem],
+    filters: &FilterData,
+    course_details: &HashMap<String, CourseDetail>,
+) -> Vec<CandidateCourse> {
+    let mut taken_names: HashSet<String> = HashSet::new();
+    let mut taken_slugs: HashSet<String> = HashSet::new();
+    for item in &eval.courses {
+        if item.excluded {
+            continue;
+        }
+        taken_names.insert(normalize_polish(&item.name));
+        if !item.slug.is_empty() && !item.slug.starts_with("name:") {
+            taken_slugs.insert(item.slug.clone());
+        }
+    }
+
+    let mut unmet_core_tags: HashSet<ThematicTag> = HashSet::new();
+    for tag in ThematicTag::core_seven() {
+        let req_id = format!("tag_{}", tag.code().to_ascii_lowercase());
+        if eval
+            .requirements
+            .iter()
+            .any(|r| r.id == req_id && r.status == RequirementStatus::Unmet)
+        {
+            unmet_core_tags.insert(tag);
+        }
+    }
+
+    let spec = eval.plan_id.spec();
+    let core_set: HashSet<ThematicTag> = ThematicTag::core_seven().into_iter().collect();
+    let mut seen_candidates: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<CandidateCourse> = Vec::new();
+
+    for c in courses_catalog {
+        let norm_name = normalize_polish(&c.name);
+        let slug = c.slug.as_deref().or_else(|| {
+            c.url
+                .trim()
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        if taken_names.contains(&norm_name) || slug.is_some_and(|s| taken_slugs.contains(s)) {
+            continue;
+        }
+        if !seen_candidates.insert(norm_name.clone()) {
+            continue;
+        }
+
+        let detail = slug.and_then(|s| course_details.get(s));
+        let course_type = detail.and_then(|d| d.course_type.as_deref()).or_else(|| {
+            c.course_type
+                .and_then(|id| filters.all_types.get(&id).map(String::as_str))
+        });
+        let tags: Vec<String> = detail
+            .filter(|d| !d.tags.is_empty())
+            .map(|d| d.tags.clone())
+            .unwrap_or_else(|| {
+                c.tags
+                    .iter()
+                    .filter_map(|id| filters.all_tags.get(id).cloned())
+                    .collect()
+            });
+        let language = detail.and_then(|d| d.language.as_deref());
+        let ects = c.points.or_else(|| detail.and_then(|d| d.points));
+
+        let cls = classify_course(&c.name, course_type, &tags, language);
+        let category = cls.category.unwrap_or(CourseCategory::Other);
+
+        let matches_req = match req.id.as_str() {
+            "total_ects" => !(category == CourseCategory::Other && ects == Some(0)),
+            id if id.starts_with("mandatory_") => {
+                cls.mandatory_id == Some(&id["mandatory_".len()..])
+            }
+            "cat_i" => category.is_i(),
+            "cat_iinz" => category == CourseCategory::IInz,
+            "cat_kinz" => category == CourseCategory::KInz,
+            "cat_oikp" => category.is_oikp() || cls.mandatory_id.is_some(),
+            "project" => {
+                if spec.requires_team_project {
+                    category == CourseCategory::Project && cls.is_team_work
+                } else {
+                    category == CourseCategory::Project
+                }
+            }
+            "team_work" => cls.is_team_work,
+            "thematic_pool" => {
+                category.is_thematic_eligible_first_cycle()
+                    && cls.thematic_tags.iter().any(|t| core_set.contains(t))
+            }
+            "tag_rpis" => {
+                category.is_thematic_eligible_first_cycle()
+                    && cls.thematic_tags.contains(&ThematicTag::RPiS)
+            }
+            "tag_io" => {
+                category.is_thematic_eligible_first_cycle()
+                    && cls.thematic_tags.contains(&ThematicTag::IO)
+            }
+            "tag_pipo" => {
+                category.is_thematic_eligible_first_cycle()
+                    && cls.thematic_tags.contains(&ThematicTag::PiPO)
+            }
+            "tag_ask" => {
+                category.is_thematic_eligible_first_cycle()
+                    && cls.thematic_tags.contains(&ThematicTag::ASK)
+            }
+            "tag_so" => {
+                category.is_thematic_eligible_first_cycle()
+                    && cls.thematic_tags.contains(&ThematicTag::SO)
+            }
+            "tag_sk" => {
+                category.is_thematic_eligible_first_cycle()
+                    && cls.thematic_tags.contains(&ThematicTag::SK)
+            }
+            "tag_bd" => {
+                category.is_thematic_eligible_first_cycle()
+                    && cls.thematic_tags.contains(&ThematicTag::BD)
+            }
+            "tag_owi" => cls.thematic_tags.contains(&ThematicTag::OWI),
+            "tag_e" => cls.thematic_tags.contains(&ThematicTag::E),
+            "proseminar" => category == CourseCategory::Proseminar,
+            "hs" => category == CourseCategory::HumanitiesSocial,
+            "cat_i2" => category == CourseCategory::I2,
+            "spec_az" => {
+                matches!(category, CourseCategory::I2 | CourseCategory::Seminar)
+                    && cls.specialty_tags.contains(&SpecialtyTag::AZ)
+            }
+            "spec_sy_pd_ng" => {
+                matches!(category, CourseCategory::I2 | CourseCategory::Seminar)
+                    && cls.specialty_tags.iter().any(|t| {
+                        matches!(t, SpecialtyTag::SY | SpecialtyTag::PD | SpecialtyTag::NG)
+                    })
+            }
+            "spec_same" => {
+                matches!(category, CourseCategory::I2 | CourseCategory::Seminar)
+                    && !cls.specialty_tags.is_empty()
+            }
+            "seminar" => category == CourseCategory::Seminar,
+            "english_i2_s" => {
+                matches!(category, CourseCategory::I2 | CourseCategory::Seminar) && cls.is_english
+            }
+            "internship" => category == CourseCategory::Internship,
+            "language_b2" | "language_b2plus" => category == CourseCategory::Language,
+            "diploma" => category == CourseCategory::DiplomaThesis,
+            _ => false,
+        };
+
+        if !matches_req {
+            continue;
+        }
+
+        let covers_unmet_tag = cls
+            .thematic_tags
+            .iter()
+            .any(|t| unmet_core_tags.contains(t));
+        candidates.push(CandidateCourse {
+            name: c.name.clone(),
+            category,
+            ects,
+            thematic_tags: cls.thematic_tags,
+            specialty_tags: cls.specialty_tags,
+            is_team_work: cls.is_team_work,
+            is_english: cls.is_english,
+            covers_unmet_tag,
+        });
+    }
+
+    let first_cycle = spec.id.is_first_cycle();
+    let is_thematic_pool = req.id == "thematic_pool";
+    candidates.sort_by(|a, b| {
+        let a_dean = first_cycle && a.category.needs_dean_consent_first_cycle();
+        let b_dean = first_cycle && b.category.needs_dean_consent_first_cycle();
+        a_dean
+            .cmp(&b_dean)
+            .then_with(|| {
+                if is_thematic_pool {
+                    b.covers_unmet_tag.cmp(&a.covers_unmet_tag)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.ects.unwrap_or(-1).cmp(&a.ects.unwrap_or(-1)))
+            .then_with(|| normalize_polish(&a.name).cmp(&normalize_polish(&b.name)))
+    });
+
+    candidates
 }

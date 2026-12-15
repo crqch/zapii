@@ -428,6 +428,16 @@ impl SpecialtyTag {
             Self::JP => "JP",
         }
     }
+
+    pub const fn label_pl(self) -> &'static str {
+        match self {
+            Self::AZ => "Algorytmika i złożoność obliczeniowa",
+            Self::SY => "Systemy sieciowe i komputerowe",
+            Self::PD => "Przetwarzanie danych",
+            Self::NG => "Metody numeryczne i grafika komputerowa",
+            Self::JP => "Języki programowania i logika",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

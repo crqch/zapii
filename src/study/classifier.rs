@@ -186,32 +186,86 @@ pub fn match_mandatory_course(name: &str) -> Option<&'static str> {
     None
 }
 
-pub fn parse_thematic_tag(raw: &str) -> Option<ThematicTag> {
+fn extract_tag_candidates(raw: &str) -> Vec<String> {
     let n = normalize_polish(raw);
-    match n.as_str() {
-        "rpis" | "rachunek prawdopodobienstwa i statystyka" => Some(ThematicTag::RPiS),
-        "io" | "inzynieria oprogramowania" => Some(ThematicTag::IO),
-        "pipo" | "projektowanie i programowanie obiektowe" => Some(ThematicTag::PiPO),
-        "ask" | "architektury systemow komputerowych" => Some(ThematicTag::ASK),
-        "so" | "systemy operacyjne" => Some(ThematicTag::SO),
-        "sk" | "sieci komputerowe" => Some(ThematicTag::SK),
-        "bd" | "bazy danych" => Some(ThematicTag::BD),
-        "owi" | "ochrona wlasnosci intelektualnej" => Some(ThematicTag::OWI),
-        "e" | "ekonomia" => Some(ThematicTag::E),
-        _ => None,
+    let mut out = Vec::new();
+    if !n.is_empty() {
+        out.push(n.clone());
     }
+    if let (Some(open), Some(close)) = (n.find('('), n.rfind(')')) {
+        if open < close {
+            let prefix = n[..open].trim();
+            if !prefix.is_empty() {
+                out.push(prefix.to_string());
+            }
+            let inner = n[open + 1..close].trim();
+            if !inner.is_empty() {
+                out.push(inner.to_string());
+            }
+        }
+    }
+    for delim in [" - ", " – ", ": "] {
+        if let Some((l, r)) = n.split_once(delim) {
+            let lt = l.trim();
+            let rt = r.trim();
+            if !lt.is_empty() {
+                out.push(lt.to_string());
+            }
+            if !rt.is_empty() {
+                out.push(rt.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_thematic_tag(raw: &str) -> Option<ThematicTag> {
+    for candidate in extract_tag_candidates(raw) {
+        let matched = match candidate.as_str() {
+            "rpis" | "rachunek prawdopodobienstwa i statystyka" => Some(ThematicTag::RPiS),
+            "io" | "inzynieria oprogramowania" => Some(ThematicTag::IO),
+            "pipo"
+            | "projektowanie i programowanie obiektowe"
+            | "programowanie i projektowanie obiektowe" => Some(ThematicTag::PiPO),
+            "ask" | "architektury systemow komputerowych" => Some(ThematicTag::ASK),
+            "so" | "systemy operacyjne" => Some(ThematicTag::SO),
+            "sk" | "sieci komputerowe" => Some(ThematicTag::SK),
+            "bd" | "bazy danych" => Some(ThematicTag::BD),
+            "owi" | "ochrona wlasnosci intelektualnej" => Some(ThematicTag::OWI),
+            "e" | "ekonomia" => Some(ThematicTag::E),
+            _ => None,
+        };
+        if matched.is_some() {
+            return matched;
+        }
+    }
+    None
 }
 
 pub fn parse_specialty_tag(raw: &str) -> Option<SpecialtyTag> {
-    let n = normalize_polish(raw);
-    match n.as_str() {
-        "az" | "algorytmika i zlozonosc obliczeniowa" => Some(SpecialtyTag::AZ),
-        "sy" | "systemy sieciowe i komputerowe" => Some(SpecialtyTag::SY),
-        "pd" | "przetwarzanie danych" => Some(SpecialtyTag::PD),
-        "ng" | "metody numeryczne i grafika komputerowa" => Some(SpecialtyTag::NG),
-        "jp" | "jezyki programowania i logika" => Some(SpecialtyTag::JP),
-        _ => None,
+    for candidate in extract_tag_candidates(raw) {
+        let matched = match candidate.as_str() {
+            "az" | "algorytmika i zlozonosc obliczeniowa" => Some(SpecialtyTag::AZ),
+            "sy" | "systemy sieciowe i komputerowe" => Some(SpecialtyTag::SY),
+            "pd" | "przetwarzanie danych" => Some(SpecialtyTag::PD),
+            "ng" | "metody numeryczne i grafika komputerowa" => Some(SpecialtyTag::NG),
+            "jp" | "jezyki programowania i logika" => Some(SpecialtyTag::JP),
+            _ => None,
+        };
+        if matched.is_some() {
+            return matched;
+        }
     }
+    None
+}
+
+pub fn is_team_work_tag(raw: &str) -> bool {
+    extract_tag_candidates(raw).iter().any(|candidate| {
+        matches!(
+            candidate.as_str(),
+            "pz" | "praca zespolowa" | "praca-zespolowa" | "teamwork" | "team work" | "team_work"
+        )
+    })
 }
 
 pub fn is_english_language(raw: Option<&str>) -> bool {
@@ -244,7 +298,7 @@ pub fn classify_course(
                 specialty_tags.push(st);
             }
         }
-        if normalize_polish(t) == "praca zespolowa" {
+        if is_team_work_tag(t) {
             is_team_work = true;
         }
     }

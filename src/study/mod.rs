@@ -7,9 +7,10 @@ pub mod sync;
 
 pub use classifier::{classify_course, match_mandatory_course, parse_manual_category};
 pub use evaluator::{
-    evaluate_study_plan, CourseSource, CurrentSemesterEcts, EctsCapSummary, EvaluationScope,
-    RequirementGroup, RequirementResult, RequirementStatus, RequirementUnit,
-    SemesterProgressSummary, StudyCourseItem, StudyEvaluation, StudyInputs,
+    available_courses_for_requirement, evaluate_study_plan, CandidateCourse, CourseSource,
+    CurrentSemesterEcts, EctsCapSummary, EvaluationScope, RequirementGroup, RequirementResult,
+    RequirementStatus, RequirementUnit, SemesterProgressSummary, StudyCourseItem, StudyEvaluation,
+    StudyInputs,
 };
 pub use plans::{
     CourseCategory, MandatoryCourseSpec, SpecialtyTag, StudyPlanId, StudyPlanSpec, ThematicTag,

@@ -27,25 +27,29 @@ const KV_KNOWN_SEMESTERS: &str = "known_semesters";
 
 pub fn load_known_semesters(db: &Database) -> Vec<SemesterRef> {
     let mut by_id: HashMap<i64, SemesterRef> = HashMap::new();
+    let history = db.load_semester_history().unwrap_or_default();
+    let empty_ids: HashSet<i64> = history
+        .iter()
+        .filter(|rec| rec.semester_id > 0 && rec.courses.is_empty())
+        .map(|rec| rec.semester_id)
+        .collect();
 
     if let Ok(Some(raw)) = db.get_kv(KV_KNOWN_SEMESTERS) {
         if let Ok(list) = serde_json::from_str::<Vec<SemesterRef>>(&raw) {
             for s in list {
-                if s.id > 0 {
+                if s.id > 0 && !empty_ids.contains(&s.id) {
                     by_id.insert(s.id, s);
                 }
             }
         }
     }
 
-    if let Ok(history) = db.load_semester_history() {
-        for rec in history {
-            if rec.semester_id > 0 {
-                by_id.entry(rec.semester_id).or_insert_with(|| SemesterRef {
-                    id: rec.semester_id,
-                    name: rec.semester_name,
-                });
-            }
+    for rec in history {
+        if rec.semester_id > 0 && !rec.courses.is_empty() {
+            by_id.entry(rec.semester_id).or_insert_with(|| SemesterRef {
+                id: rec.semester_id,
+                name: rec.semester_name,
+            });
         }
     }
 
@@ -55,13 +59,21 @@ pub fn load_known_semesters(db: &Database) -> Vec<SemesterRef> {
 }
 
 pub fn merge_known_semesters(db: &Database, incoming: &[SemesterRef]) -> Vec<SemesterRef> {
+    let empty_ids: HashSet<i64> = db
+        .load_semester_history()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rec| rec.semester_id > 0 && rec.courses.is_empty())
+        .map(|rec| rec.semester_id)
+        .collect();
+
     let mut by_id: HashMap<i64, SemesterRef> = load_known_semesters(db)
         .into_iter()
         .map(|s| (s.id, s))
         .collect();
 
     for s in incoming {
-        if s.id <= 0 {
+        if s.id <= 0 || empty_ids.contains(&s.id) {
             continue;
         }
         match by_id.get_mut(&s.id) {
@@ -77,6 +89,8 @@ pub fn merge_known_semesters(db: &Database, incoming: &[SemesterRef]) -> Vec<Sem
             }
         }
     }
+
+    by_id.retain(|id, _| !empty_ids.contains(id));
 
     let mut out: Vec<SemesterRef> = by_id.into_values().collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.id));
@@ -125,8 +139,15 @@ pub async fn sync_study_history(
     let mut semesters_fetched = 1usize;
     let mut semesters_failed = 0usize;
     let mut consecutive_empty = 0usize;
-    let mut non_empty_seen = !current_tt.courses.is_empty();
-    let mut discovered_semesters: Vec<SemesterRef> = current_tt.semesters.clone();
+    let current_has_entries = !current_tt.courses.is_empty() || !current_tt.groups.is_empty();
+    let mut non_empty_seen = current_has_entries;
+    let mut discovered_semesters: Vec<SemesterRef> = Vec::new();
+    if matched_current_id > 0 && current_has_entries {
+        discovered_semesters.push(SemesterRef {
+            id: matched_current_id,
+            name: current_sem_name.clone(),
+        });
+    }
 
     // Zapisy lists visible semesters; sort descending by ID (newest first).
     let mut sem_refs = current_tt.semesters.clone();
@@ -140,43 +161,19 @@ pub async fn sync_study_history(
         }
         semesters_checked += 1;
 
-        let cached_non_empty = cached_history
-            .get(&sref.id)
-            .filter(|c| !c.courses.is_empty());
+        let cached_opt = if !force_refresh {
+            cached_history.get(&sref.id)
+        } else {
+            None
+        };
 
-        let rec = if !force_refresh {
-            if let Some(cached) = cached_non_empty {
-                cached.clone()
-            } else {
-                match client.fetch_timetable(Some(sref.id)).await {
-                    Ok(page) => {
-                        semesters_fetched += 1;
-                        let rec = SemesterHistoryRecord {
-                            semester_id: sref.id,
-                            semester_name: sref.name.clone(),
-                            total_ects: page.total_ects,
-                            courses: page.courses,
-                        };
-                        let _ = db.save_semester_history(&rec);
-                        update_catalog_from_entries(db, &rec.courses);
-                        rec
-                    }
-                    Err(ApiError::AuthRequired) => return Err(ApiError::AuthRequired),
-                    Err(err) => {
-                        tracing::warn!(
-                            semester_id = sref.id,
-                            semester = %sref.name,
-                            "Failed to fetch visible semester timetable: {err}"
-                        );
-                        semesters_failed += 1;
-                        continue;
-                    }
-                }
-            }
+        let (rec, fetched_had_groups) = if let Some(cached) = cached_opt {
+            (cached.clone(), false)
         } else {
             match client.fetch_timetable(Some(sref.id)).await {
                 Ok(page) => {
                     semesters_fetched += 1;
+                    let had_groups = !page.groups.is_empty();
                     let rec = SemesterHistoryRecord {
                         semester_id: sref.id,
                         semester_name: sref.name.clone(),
@@ -185,14 +182,14 @@ pub async fn sync_study_history(
                     };
                     let _ = db.save_semester_history(&rec);
                     update_catalog_from_entries(db, &rec.courses);
-                    rec
+                    (rec, had_groups)
                 }
                 Err(ApiError::AuthRequired) => return Err(ApiError::AuthRequired),
                 Err(err) => {
                     tracing::warn!(
                         semester_id = sref.id,
                         semester = %sref.name,
-                        "Failed to force-refresh visible semester timetable: {err}"
+                        "Failed to fetch visible semester timetable: {err}"
                     );
                     semesters_failed += 1;
                     continue;
@@ -200,11 +197,13 @@ pub async fn sync_study_history(
             }
         };
 
-        if rec.courses.is_empty() {
+        let has_entries = !rec.courses.is_empty() || fetched_had_groups;
+        if !has_entries {
             consecutive_empty += 1;
         } else {
             non_empty_seen = true;
             consecutive_empty = 0;
+            discovered_semesters.push(sref.clone());
         }
     }
 
@@ -225,67 +224,69 @@ pub async fn sync_study_history(
                 break;
             }
 
-            let cached_non_empty = if !force_refresh {
-                cached_history
-                    .get(&probe_id)
-                    .filter(|c| !c.courses.is_empty())
+            let cached_opt = if !force_refresh {
+                cached_history.get(&probe_id)
             } else {
                 None
             };
 
-            if let Some(cached) = cached_non_empty {
+            if let Some(cached) = cached_opt {
                 semesters_checked += 1;
-                non_empty_seen = true;
-                consecutive_empty = 0;
                 consecutive_errors = 0;
-                discovered_semesters.push(SemesterRef {
-                    id: probe_id,
-                    name: cached.semester_name.clone(),
-                });
-                continue;
-            }
-
-            match client.fetch_timetable(Some(probe_id)).await {
-                Ok(page) => {
-                    consecutive_errors = 0;
-                    semesters_checked += 1;
-                    semesters_fetched += 1;
-                    let sem_name = page
-                        .current_semester
-                        .clone()
-                        .unwrap_or_else(|| format!("Semester #{probe_id}"));
-                    let rec = SemesterHistoryRecord {
-                        semester_id: probe_id,
-                        semester_name: sem_name.clone(),
-                        total_ects: page.total_ects,
-                        courses: page.courses,
-                    };
-                    let _ = db.save_semester_history(&rec);
-                    update_catalog_from_entries(db, &rec.courses);
-                    if !rec.courses.is_empty() {
-                        non_empty_seen = true;
-                        consecutive_empty = 0;
-                        discovered_semesters.push(SemesterRef {
-                            id: probe_id,
-                            name: sem_name,
-                        });
-                    } else {
-                        consecutive_empty += 1;
-                    }
+                if !cached.courses.is_empty() {
+                    non_empty_seen = true;
+                    consecutive_empty = 0;
+                    discovered_semesters.push(SemesterRef {
+                        id: probe_id,
+                        name: cached.semester_name.clone(),
+                    });
+                } else {
+                    consecutive_empty += 1;
                 }
-                Err(ApiError::AuthRequired) => return Err(ApiError::AuthRequired),
-                Err(ApiError::NotFound(_)) => break,
-                Err(err) => {
-                    tracing::warn!(
-                        semester_id = probe_id,
-                        "Failed to probe older semester timetable: {err}"
-                    );
-                    semesters_failed += 1;
-                    consecutive_errors += 1;
-                    if consecutive_errors >= 2 {
-                        break;
+            } else {
+                match client.fetch_timetable(Some(probe_id)).await {
+                    Ok(page) => {
+                        consecutive_errors = 0;
+                        semesters_checked += 1;
+                        semesters_fetched += 1;
+                        let sem_name = page
+                            .current_semester
+                            .clone()
+                            .unwrap_or_else(|| format!("Semester #{probe_id}"));
+                        let has_entries = !page.courses.is_empty() || !page.groups.is_empty();
+                        let rec = SemesterHistoryRecord {
+                            semester_id: probe_id,
+                            semester_name: sem_name.clone(),
+                            total_ects: page.total_ects,
+                            courses: page.courses,
+                        };
+                        let _ = db.save_semester_history(&rec);
+                        update_catalog_from_entries(db, &rec.courses);
+                        if has_entries {
+                            non_empty_seen = true;
+                            consecutive_empty = 0;
+                            discovered_semesters.push(SemesterRef {
+                                id: probe_id,
+                                name: sem_name,
+                            });
+                        } else {
+                            consecutive_empty += 1;
+                        }
                     }
-                    continue;
+                    Err(ApiError::AuthRequired) => return Err(ApiError::AuthRequired),
+                    Err(ApiError::NotFound(_)) => break,
+                    Err(err) => {
+                        tracing::warn!(
+                            semester_id = probe_id,
+                            "Failed to probe older semester timetable: {err}"
+                        );
+                        semesters_failed += 1;
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 2 {
+                            break;
+                        }
+                        continue;
+                    }
                 }
             }
 
