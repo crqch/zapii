@@ -7,9 +7,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use zapii::api::client::ZapisyClient;
 use zapii::api::models::{
-    CourseDetail, CourseRef, FilterData, GroupJson, StudentProfile, TeacherRef,
+    CourseDetail, CourseListItem, CourseRef, FilterData, GroupJson, StudentProfile, TeacherRef,
     TimetableCourseEntry,
 };
+use zapii::api::parsers::course::parse_course_detail_html;
 use zapii::api::parsers::prototype::parse_timetable_html;
 use zapii::config::keymap::{Action, KeyCombo, Keymap, ResolveResult};
 use zapii::config::Config;
@@ -18,8 +19,9 @@ use zapii::storage::db::{
     SemesterHistoryRecord,
 };
 use zapii::study::{
-    classify_course, evaluate_study_plan, load_known_semesters, sync_study_history, CourseCategory,
-    EvaluationScope, RequirementStatus, SpecialtyTag, StudyInputs, StudyPlanId, ThematicTag,
+    available_courses_for_requirement, classify_course, evaluate_study_plan, load_known_semesters,
+    sync_study_history, CourseCategory, EvaluationScope, RequirementStatus, SpecialtyTag,
+    StudyInputs, StudyPlanId, ThematicTag,
 };
 
 fn make_detail(
@@ -1323,4 +1325,507 @@ async fn sync_study_history_probes_older_semesters_and_survives_failures() {
     let known = load_known_semesters(&db);
     assert!(known.iter().any(|s| s.id == 352));
     assert!(known.iter().any(|s| s.id == 354));
+}
+
+#[test]
+fn parses_multiline_whitespace_semester_hrefs() {
+    let html = r#"
+    <!DOCTYPE html>
+    <html><body>
+      <div class="dropdown">
+        <div class="btn-group">
+          <button disabled><strong>Semestr 2026/27 zimowy</strong></button>
+          <div class="dropdown-menu">
+            <a class="dropdown-item semester-link" href="
+                            /timetable/semester/354/
+                        ">2026/27 zimowy</a>
+            <a class="dropdown-item semester-link" href="
+                            /timetable/semester/353/
+                        ">2025/26 letni</a>
+            <a class="dropdown-item semester-link" href="
+                            /timetable/semester/352/
+                        ">2025/26 zimowy</a>
+            <a class="dropdown-item semester-link" href="
+                            /timetable/semester/351/
+                        ">2024/25 letni</a>
+            <a class="dropdown-item semester-link" href="
+                            /timetable/semester/350/
+                        ">2024/25 zimowy</a>
+          </div>
+        </div>
+      </div>
+      <table id="enr-schedule-listByCourse">
+        <tfoot><tr><td>Suma punktów ECTS:</td><td class="ects">32</td></tr></tfoot>
+        <tbody>
+          <tr class="courseHeader">
+            <td class="name"><a href="
+                /courses/kurs-wstep-do-programowania-w-jezyku-c-202526-zimowy
+            ">Wstęp do programowania w języku C</a></td>
+            <td class="ects">5</td>
+          </tr>
+        </tbody>
+      </table>
+    </body></html>
+    "#;
+
+    let tt = parse_timetable_html(html).expect("parse multiline whitespace hrefs");
+    assert_eq!(tt.current_semester.as_deref(), Some("2026/27 zimowy"));
+    let ids: Vec<i64> = tt.semesters.iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![354, 353, 352, 351, 350]);
+    assert_eq!(
+        tt.courses[0].slug,
+        "kurs-wstep-do-programowania-w-jezyku-c-202526-zimowy"
+    );
+}
+
+#[tokio::test]
+async fn sync_study_history_filters_out_empty_semesters() {
+    let server = MockServer::start().await;
+
+    let dropdown = r#"
+      <a class="dropdown-item semester-link" href="
+          /timetable/semester/354/
+      ">2026/27 zimowy</a>
+      <a class="dropdown-item semester-link" href="
+          /timetable/semester/353/
+      ">2025/26 letni</a>
+      <a class="dropdown-item semester-link" href="
+          /timetable/semester/352/
+      ">2025/26 zimowy</a>
+      <a class="dropdown-item semester-link" href="
+          /timetable/semester/351/
+      ">2024/25 letni</a>
+      <a class="dropdown-item semester-link" href="
+          /timetable/semester/350/
+      ">2024/25 zimowy</a>
+    "#;
+
+    Mock::given(method("GET"))
+        .and(path("/timetable/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<!DOCTYPE html><html><body>
+              <div class="dropdown">
+                <button disabled><strong>Semestr 2026/27 zimowy</strong></button>
+                <div class="dropdown-menu">{dropdown}</div>
+              </div>
+              <table id="enr-schedule-listByCourse">
+                <tfoot><tr><td>Suma:</td><td class="ects">38</td></tr></tfoot>
+                <tbody>
+                  <tr class="courseHeader">
+                    <td class="name"><a href="/courses/mia-26z">MIA</a></td>
+                    <td class="ects">4</td>
+                  </tr>
+                </tbody>
+              </table>
+            </body></html>"#
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/timetable/semester/353/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<!DOCTYPE html><html><body>
+              <div class="dropdown">
+                <button disabled><strong>Semestr 2025/26 letni</strong></button>
+                <div class="dropdown-menu">{dropdown}</div>
+              </div>
+              <table id="enr-schedule-listByCourse">
+                <tfoot><tr><td>Suma:</td><td class="ects">30</td></tr></tfoot>
+                <tbody>
+                  <tr class="courseHeader">
+                    <td class="name"><a href="/courses/po-25l">PO</a></td>
+                    <td class="ects">6</td>
+                  </tr>
+                </tbody>
+              </table>
+            </body></html>"#
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/timetable/semester/352/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<!DOCTYPE html><html><body>
+              <div class="dropdown">
+                <button disabled><strong>Semestr 2025/26 zimowy</strong></button>
+                <div class="dropdown-menu">{dropdown}</div>
+              </div>
+              <table id="enr-schedule-listByCourse">
+                <tfoot><tr><td>Suma:</td><td class="ects">32</td></tr></tfoot>
+                <tbody>
+                  <tr class="courseHeader">
+                    <td class="name"><a href="/courses/c-25z">Wstęp do C</a></td>
+                    <td class="ects">5</td>
+                  </tr>
+                </tbody>
+              </table>
+            </body></html>"#
+        )))
+        .mount(&server)
+        .await;
+
+    for (id, label) in [
+        (351, "2024/25 letni"),
+        (350, "2024/25 zimowy"),
+        (349, "2023/24 letni"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/timetable/semester/{id}/")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<!DOCTYPE html><html><body>
+                  <div class="dropdown">
+                    <button disabled><strong>Semestr {label}</strong></button>
+                  </div>
+                  <table id="enr-schedule-listByCourse">
+                    <tfoot><tr><td>Suma:</td><td class="ects">0</td></tr></tfoot>
+                    <tbody></tbody>
+                  </table>
+                </body></html>"#
+            )))
+            .mount(&server)
+            .await;
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/timetable/semester/348/"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    for slug in ["mia-26z", "po-25l", "c-25z"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/courses/{slug}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html></html>"))
+            .mount(&server)
+            .await;
+    }
+
+    let client =
+        ZapisyClient::new(&server.uri(), &format!("{}/cas/", server.uri()), 20, "en").unwrap();
+    let db = Database::open_in_memory().unwrap();
+
+    let res = sync_study_history(&client, &db, false, false)
+        .await
+        .expect("sync should succeed");
+
+    let ids: Vec<i64> = res.known_semesters.iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![354, 353, 352]);
+    let loaded_ids: Vec<i64> = load_known_semesters(&db).iter().map(|s| s.id).collect();
+    assert_eq!(loaded_ids, vec![354, 353, 352]);
+}
+
+#[test]
+fn parses_live_zapisy_infobox_parenthesized_tags_and_resolves_requirements() {
+    let ask_html = r#"<!DOCTYPE html><html><body>
+      <h1>Architektury systemów komputerowych <small>2025/26 letni</small></h1>
+      <table class="table table-bordered table-md-responsive table-infobox"><tbody>
+        <tr><th>Język wykładowy</th><td>Polski</td></tr>
+        <tr><th>Rodzaj</th><td>Informatyczny 1</td></tr>
+        <tr><th>ECTS</th><td>8</td></tr>
+        <tr><th>Tagi</th><td class="badges"><ul><li class="badge bg-success me-2">ASK (Architektury systemów komputerowych)</li></ul></td></tr>
+        <tr><th>Grupy efektów kształcenia</th><td class="badges"><ul><li class="badge bg-info me-2">Architektury systemów komputerowych</li></ul></td></tr>
+      </tbody></table>
+    </body></html>"#;
+
+    let po_html = r#"<!DOCTYPE html><html><body>
+      <h1>Programowanie obiektowe <small>2025/26 letni</small></h1>
+      <table class="table table-bordered table-md-responsive table-infobox"><tbody>
+        <tr><th>Język wykładowy</th><td>Polski</td></tr>
+        <tr><th>Rodzaj</th><td>Informatyczny 1</td></tr>
+        <tr><th>ECTS</th><td>6</td></tr>
+        <tr><th>Tagi</th><td class="badges"><ul><li class="badge bg-success me-2">PiPO (Projektowanie i programowanie obiektowe)</li></ul></td></tr>
+        <tr><th>Grupy efektów kształcenia</th><td class="badges"><ul>
+          <li class="badge bg-info me-2">Podstawy inżynierii oprogramowania</li>
+          <li class="badge bg-info me-2">Programowanie i projektowanie obiektowe</li>
+        </ul></td></tr>
+      </tbody></table>
+    </body></html>"#;
+
+    let so_html = r#"<!DOCTYPE html><html><body>
+      <h1>Systemy operacyjne <small>2026/27 zimowy</small></h1>
+      <table class="table table-bordered table-md-responsive table-infobox"><tbody>
+        <tr><th>Język wykładowy</th><td>Polski</td></tr>
+        <tr><th>Rodzaj</th><td>Informatyczny 1</td></tr>
+        <tr><th>ECTS</th><td>8</td></tr>
+        <tr><th>Tagi</th><td class="badges"><ul><li class="badge bg-success me-2">SO (Systemy operacyjne)</li></ul></td></tr>
+        <tr><th>Grupy efektów kształcenia</th><td class="badges"><ul><li class="badge bg-info me-2">Systemy operacyjne</li></ul></td></tr>
+      </tbody></table>
+    </body></html>"#;
+
+    let mia_html = r#"<!DOCTYPE html><html><body>
+      <h1>Metody implementacji algorytmów <small>2026/27 zimowy</small></h1>
+      <table class="table table-bordered table-md-responsive table-infobox"><tbody>
+        <tr><th>Język wykładowy</th><td>Polski</td></tr>
+        <tr><th>Rodzaj</th><td>Inne</td></tr>
+        <tr><th>ECTS</th><td>4</td></tr>
+        <tr><th>Tagi</th><td class="badges"><ul><li class="badge bg-success me-2">AZ (algorytmika i złożoność obliczeniowa)</li></ul></td></tr>
+      </tbody></table>
+    </body></html>"#;
+
+    let projekt_html = r#"<!DOCTYPE html><html><body>
+      <h1>Projekt: Implementacja języka Fram <small>2026/27 zimowy</small></h1>
+      <table class="table table-bordered table-md-responsive table-infobox"><tbody>
+        <tr><th>Język wykładowy</th><td>Polski</td></tr>
+        <tr><th>Rodzaj</th><td>Projekt</td></tr>
+        <tr><th>ECTS</th><td>4</td></tr>
+        <tr><th>Tagi</th><td class="badges"><ul><li class="badge bg-success me-2">PZ (Praca zespołowa)</li></ul></td></tr>
+      </tbody></table>
+    </body></html>"#;
+
+    let mut details = HashMap::new();
+    for (slug, html) in [
+        ("architektury-systemow-komputerowych-202526-letni", ask_html),
+        ("programowanie-obiektowe-202526-letni", po_html),
+        ("systemy-operacyjne-202627-zimowy", so_html),
+        ("metody-implementacji-algorytmow-202627-zimowy", mia_html),
+        (
+            "projekt-implementacja-jezyka-fram-202627-zimowy",
+            projekt_html,
+        ),
+    ] {
+        details.insert(slug.to_string(), parse_course_detail_html(slug, html));
+    }
+
+    let history = vec![
+        SemesterHistoryRecord {
+            semester_id: 353,
+            semester_name: "2025/26 letni".into(),
+            total_ects: Some(14),
+            courses: vec![
+                TimetableCourseEntry {
+                    name: "Architektury systemów komputerowych".into(),
+                    slug: "architektury-systemow-komputerowych-202526-letni".into(),
+                    points: Some(8),
+                },
+                TimetableCourseEntry {
+                    name: "Programowanie obiektowe".into(),
+                    slug: "programowanie-obiektowe-202526-letni".into(),
+                    points: Some(6),
+                },
+            ],
+        },
+        SemesterHistoryRecord {
+            semester_id: 0,
+            semester_name: "2026/27 zimowy".into(),
+            total_ects: Some(16),
+            courses: vec![
+                TimetableCourseEntry {
+                    name: "Systemy operacyjne".into(),
+                    slug: "systemy-operacyjne-202627-zimowy".into(),
+                    points: Some(8),
+                },
+                TimetableCourseEntry {
+                    name: "Metody implementacji algorytmów".into(),
+                    slug: "metody-implementacji-algorytmow-202627-zimowy".into(),
+                    points: Some(4),
+                },
+                TimetableCourseEntry {
+                    name: "Projekt: Implementacja języka Fram".into(),
+                    slug: "projekt-implementacja-jezyka-fram-202627-zimowy".into(),
+                    points: Some(4),
+                },
+            ],
+        },
+    ];
+
+    let profile = StudentProfile {
+        current_semester: Some("2026/27 zimowy".into()),
+        ..Default::default()
+    };
+
+    let eval = evaluate_study_plan(&StudyInputs {
+        plan_override: Some(StudyPlanId::InfInz2024),
+        scope: EvaluationScope::WithEnrolled,
+        az_exemptions: 0,
+        now_utc: Utc::now(),
+        profile: Some(&profile),
+        courses_catalog: &[],
+        filters: &FilterData::default(),
+        groups_by_id: &HashMap::new(),
+        queued_actions: &[],
+        course_details: &details,
+        semester_history: &history,
+        manual_credits: &[],
+        overrides: &HashMap::new(),
+    });
+
+    let req_status = |id: &str| {
+        eval.requirements
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("missing requirement {id}"))
+            .clone()
+    };
+
+    assert_eq!(req_status("tag_ask").status, RequirementStatus::Met);
+    assert_eq!(req_status("tag_pipo").status, RequirementStatus::Met);
+    assert_eq!(req_status("tag_so").status, RequirementStatus::Met);
+    // `Podstawy inżynierii oprogramowania` in Grupy efektów kształcenia must NOT satisfy tag_io.
+    assert_eq!(req_status("tag_io").status, RequirementStatus::Unmet);
+    // Team project badge `PZ (Praca zespołowa)` + Projekt must satisfy team project requirement.
+    assert_eq!(req_status("project").status, RequirementStatus::Met);
+
+    let pool = req_status("thematic_pool");
+    assert_eq!(pool.current_value, 22);
+    assert_eq!(pool.target_value, 28);
+
+    let mia = eval
+        .courses
+        .iter()
+        .find(|c| c.slug == "metody-implementacji-algorytmow-202627-zimowy")
+        .expect("MIA course item");
+    assert_eq!(mia.specialty_tags, vec![SpecialtyTag::AZ]);
+}
+
+#[test]
+fn available_courses_for_requirement_excludes_taken_and_prioritizes_unmet_tags() {
+    let mut filters = FilterData::default();
+    filters.all_types.insert(1, "Informatyczny 1".into());
+    filters.all_types.insert(2, "Projekt".into());
+    filters
+        .all_tags
+        .insert(10, "ASK (Architektury systemów komputerowych)".into());
+    filters.all_tags.insert(11, "BD (Bazy danych)".into());
+    filters.all_tags.insert(12, "SK (Sieci komputerowe)".into());
+    filters.all_tags.insert(13, "PZ (Praca zespołowa)".into());
+
+    let catalog = vec![
+        CourseListItem {
+            id: 1,
+            name: "Architektury systemów komputerowych".into(),
+            course_type: Some(1),
+            recommended_for_first_year: false,
+            owner: None,
+            effects: vec![],
+            tags: vec![10],
+            url: "/courses/ask-26z".into(),
+            slug: Some("ask-26z".into()),
+            points: Some(8),
+        },
+        CourseListItem {
+            id: 2,
+            name: "Systemy wbudowane".into(),
+            course_type: Some(1),
+            recommended_for_first_year: false,
+            owner: None,
+            effects: vec![],
+            tags: vec![10],
+            url: "/courses/systemy-wbudowane-26z".into(),
+            slug: Some("systemy-wbudowane-26z".into()),
+            points: Some(8),
+        },
+        CourseListItem {
+            id: 3,
+            name: "Bazy danych".into(),
+            course_type: Some(1),
+            recommended_for_first_year: false,
+            owner: None,
+            effects: vec![],
+            tags: vec![11],
+            url: "/courses/bazy-danych-26z".into(),
+            slug: Some("bazy-danych-26z".into()),
+            points: Some(6),
+        },
+        CourseListItem {
+            id: 4,
+            name: "Sieci komputerowe".into(),
+            course_type: Some(1),
+            recommended_for_first_year: false,
+            owner: None,
+            effects: vec![],
+            tags: vec![12],
+            url: "/courses/sieci-komputerowe-26z".into(),
+            slug: Some("sieci-komputerowe-26z".into()),
+            points: Some(6),
+        },
+        CourseListItem {
+            id: 5,
+            name: "Projekt: Aplikacja webowa".into(),
+            course_type: Some(2),
+            recommended_for_first_year: false,
+            owner: None,
+            effects: vec![],
+            tags: vec![13],
+            url: "/courses/projekt-web-26z".into(),
+            slug: Some("projekt-web-26z".into()),
+            points: Some(4),
+        },
+    ];
+
+    let mut details = HashMap::new();
+    details.insert(
+        "ask-25l".to_string(),
+        make_detail(
+            "ask-25l",
+            "Architektury systemów komputerowych",
+            8,
+            "Informatyczny 1",
+            &["ASK (Architektury systemów komputerowych)"],
+            None,
+        ),
+    );
+    let history = vec![SemesterHistoryRecord {
+        semester_id: 353,
+        semester_name: "2025/26 letni".into(),
+        total_ects: Some(8),
+        courses: vec![TimetableCourseEntry {
+            name: "Architektury systemów komputerowych".into(),
+            slug: "ask-25l".into(),
+            points: Some(8),
+        }],
+    }];
+
+    let eval = evaluate_study_plan(&StudyInputs {
+        plan_override: Some(StudyPlanId::InfInz2024),
+        scope: EvaluationScope::WithEnrolled,
+        az_exemptions: 0,
+        now_utc: Utc::now(),
+        profile: None,
+        courses_catalog: &catalog,
+        filters: &filters,
+        groups_by_id: &HashMap::new(),
+        queued_actions: &[],
+        course_details: &details,
+        semester_history: &history,
+        manual_credits: &[],
+        overrides: &HashMap::new(),
+    });
+
+    let find_req = |id: &str| eval.requirements.iter().find(|r| r.id == id).expect("req");
+
+    let pool_avail = available_courses_for_requirement(
+        find_req("thematic_pool"),
+        &eval,
+        &catalog,
+        &filters,
+        &details,
+    );
+    let pool_names: Vec<&str> = pool_avail.iter().map(|c| c.name.as_str()).collect();
+    assert!(!pool_names.contains(&"Architektury systemów komputerowych"));
+    // Unmet tags (BD, SK) should appear before already-met ASK course despite fewer ECTS (6 vs 8).
+    assert_eq!(
+        pool_names,
+        vec!["Bazy danych", "Sieci komputerowe", "Systemy wbudowane"]
+    );
+    assert!(pool_avail[0].covers_unmet_tag);
+    assert!(!pool_avail[2].covers_unmet_tag);
+
+    let bd_avail =
+        available_courses_for_requirement(find_req("tag_bd"), &eval, &catalog, &filters, &details);
+    assert_eq!(
+        bd_avail.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["Bazy danych"]
+    );
+
+    let proj_avail =
+        available_courses_for_requirement(find_req("project"), &eval, &catalog, &filters, &details);
+    assert_eq!(
+        proj_avail
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Projekt: Aplikacja webowa"]
+    );
 }
