@@ -114,6 +114,14 @@ impl Theme {
         ]
     }
 
+    pub fn find_preset(name: &str) -> Option<&'static str> {
+        let trimmed = name.trim();
+        Self::available_presets()
+            .iter()
+            .copied()
+            .find(|p| p.eq_ignore_ascii_case(trimmed))
+    }
+
     pub fn preset(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
             "ansi" => Self {

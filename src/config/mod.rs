@@ -266,6 +266,10 @@ impl Config {
         Ok(())
     }
 
+    pub fn save(&self, paths: &AppPaths) -> anyhow::Result<()> {
+        self.write_default_force(paths)
+    }
+
     pub fn sanitize(&mut self) {
         if self.automation.max_requests_per_sec == 0 {
             self.automation.max_requests_per_sec = 1;
