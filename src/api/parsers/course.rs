@@ -48,9 +48,13 @@ pub fn parse_course_detail_html(slug: &str, html: &str) -> CourseDetail {
             let value = clean_text(&td.text().collect::<String>());
 
             match label.as_str() {
-                "Język wykładowy" => detail.language = (!value.is_empty()).then_some(value),
-                "Opiekun" => detail.owner = (!value.is_empty()).then_some(value),
-                "Liczba godzin" => {
+                "Język wykładowy" | "Language" | "Lecture language" => {
+                    detail.language = (!value.is_empty()).then_some(value);
+                }
+                "Opiekun" | "Coordinator" | "Owner" => {
+                    detail.owner = (!value.is_empty()).then_some(value);
+                }
+                "Liczba godzin" | "Hours" | "Number of hours" => {
                     let parts: Vec<String> = td
                         .select(&li_sel)
                         .map(|li| clean_text(&li.text().collect::<String>()))
@@ -62,27 +66,49 @@ pub fn parse_course_detail_html(slug: &str, html: &str) -> CourseDetail {
                         Some(parts.join(" + "))
                     };
                 }
-                "Rodzaj" => detail.course_type = (!value.is_empty()).then_some(value),
+                "Rodzaj" | "Type" | "Course type" => {
+                    detail.course_type = (!value.is_empty()).then_some(value);
+                }
                 "ECTS" => detail.points = value.parse::<i32>().ok(),
-                "Polecany dla I roku" => {
+                "Polecany dla I roku" | "Recommended for first year" => {
                     detail.recommended_for_first_year = parse_yes_no(&value);
                 }
-                "Egzamin" => {
+                "Egzamin" | "Exam" => {
                     detail.has_exam = parse_yes_no(&value);
                 }
-                "Tagi" => {
-                    detail.tags = td
+                "Tagi" | "Tags" => {
+                    let items: Vec<String> = td
                         .select(&li_sel)
                         .map(|li| clean_text(&li.text().collect::<String>()))
                         .filter(|s| !s.is_empty())
                         .collect();
+                    detail.tags = if !items.is_empty() {
+                        items
+                    } else {
+                        value
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    };
                 }
-                "Grupy efektów kształcenia" => {
-                    detail.effects = td
+                "Grupy efektów kształcenia" | "Learning outcomes" | "Effects" => {
+                    let items: Vec<String> = td
                         .select(&li_sel)
                         .map(|li| clean_text(&li.text().collect::<String>()))
                         .filter(|s| !s.is_empty())
                         .collect();
+                    detail.effects = if !items.is_empty() {
+                        items
+                    } else {
+                        value
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    };
                 }
                 _ => {}
             }

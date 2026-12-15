@@ -128,9 +128,11 @@ pub fn parse_timetable_html(html: &str) -> Result<TimetablePage, ApiError> {
             let slug = link
                 .and_then(|a| a.value().attr("href"))
                 .and_then(|href| {
-                    href.trim_end_matches('/')
+                    href.trim()
+                        .trim_end_matches('/')
                         .rsplit('/')
                         .next()
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or_default()
@@ -191,10 +193,13 @@ fn extract_script_text(doc: &Html, selector: &str) -> Option<String> {
 }
 
 pub fn extract_trailing_i64(href: &str) -> Option<i64> {
-    href.trim_end_matches('/')
+    let trimmed = href.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    without_query
+        .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .and_then(|s| s.parse::<i64>().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
 }
 
 pub fn clean_text(raw: &str) -> String {

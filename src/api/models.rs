@@ -56,9 +56,11 @@ pub struct CourseRef {
 impl CourseRef {
     pub fn slug(&self) -> Option<&str> {
         self.url
+            .trim()
             .trim_end_matches('/')
             .rsplit('/')
             .next()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
     }
 }
