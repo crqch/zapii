@@ -18,6 +18,7 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<SideEffect> 
         Mode::Roster => handle_roster_mode(state, key),
         Mode::AddCredit => handle_add_credit_mode(state, key),
         Mode::SemesterSelect => handle_semester_select_mode(state, key),
+        Mode::StudyDetail => handle_study_detail_mode(state, key),
     }
 }
 
@@ -112,11 +113,40 @@ fn handle_command_mode(state: &mut AppState, key: KeyEvent) -> Vec<SideEffect> {
             state.execute_command(&cmd)
         }
         KeyCode::Tab => {
+            if state.command_suggestions.is_empty() {
+                state.update_command_suggestions();
+            }
             if !state.command_suggestions.is_empty() {
-                let chosen = state.command_suggestions[state.command_sugg_idx].clone();
-                state.command_input = chosen;
-                state.command_sugg_idx =
-                    (state.command_sugg_idx + 1) % state.command_suggestions.len();
+                let len = state.command_suggestions.len();
+                let cur = state.command_sugg_idx.min(len - 1);
+                let next_idx = if state.command_input == state.command_suggestions[cur] {
+                    (cur + 1) % len
+                } else {
+                    cur
+                };
+                state.command_sugg_idx = next_idx;
+                let chosen = state.command_suggestions[next_idx].clone();
+                state.command_input = chosen.clone();
+                if len == 1 && chosen.ends_with(' ') {
+                    state.update_command_suggestions();
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::BackTab => {
+            if state.command_suggestions.is_empty() {
+                state.update_command_suggestions();
+            }
+            if !state.command_suggestions.is_empty() {
+                let len = state.command_suggestions.len();
+                let cur = state.command_sugg_idx.min(len - 1);
+                let prev = (cur + len - 1) % len;
+                state.command_sugg_idx = prev;
+                let chosen = state.command_suggestions[prev].clone();
+                state.command_input = chosen.clone();
+                if len == 1 && chosen.ends_with(' ') {
+                    state.update_command_suggestions();
+                }
             }
             Vec::new()
         }
@@ -516,4 +546,35 @@ fn handle_semester_select_mode(state: &mut AppState, key: KeyEvent) -> Vec<SideE
         }
         _ => Vec::new(),
     }
+}
+
+fn handle_study_detail_mode(state: &mut AppState, key: KeyEvent) -> Vec<SideEffect> {
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+            state.mode = Mode::Normal;
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            state.study_detail_scroll = state.study_detail_scroll.saturating_add(1);
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.study_detail_scroll = state.study_detail_scroll.saturating_sub(1);
+        }
+        KeyCode::PageDown => {
+            state.study_detail_scroll = state.study_detail_scroll.saturating_add(8);
+        }
+        KeyCode::PageUp => {
+            state.study_detail_scroll = state.study_detail_scroll.saturating_sub(8);
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.study_detail_scroll = state.study_detail_scroll.saturating_add(8);
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.study_detail_scroll = state.study_detail_scroll.saturating_sub(8);
+        }
+        KeyCode::Char('g') | KeyCode::Home => {
+            state.study_detail_scroll = 0;
+        }
+        _ => {}
+    }
+    Vec::new()
 }

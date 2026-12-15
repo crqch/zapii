@@ -116,6 +116,7 @@ pub enum Mode {
     Roster,
     AddCredit,
     SemesterSelect,
+    StudyDetail,
 }
 
 impl Mode {
@@ -132,6 +133,7 @@ impl Mode {
             Self::Roster => i18n.t_owned("modes.roster"),
             Self::AddCredit => i18n.t_owned("modes.add_credit"),
             Self::SemesterSelect => i18n.t_owned("modes.semester_select"),
+            Self::StudyDetail => i18n.t_owned("modes.study_detail"),
         }
     }
 }
@@ -425,6 +427,8 @@ pub enum SideEffect {
         excluded: bool,
     },
     FetchMissingActiveDetails(Vec<String>),
+    SaveTheme(String),
+    SaveLanguage(Locale),
     Quit,
 }
 
@@ -520,6 +524,7 @@ pub struct AppState {
     pub study_focus: StudyPlanFocus,
     pub study_req_cursor: usize,
     pub study_course_cursor: usize,
+    pub study_detail_scroll: u16,
 }
 
 impl AppState {
@@ -620,6 +625,7 @@ impl AppState {
             study_focus: StudyPlanFocus::Requirements,
             study_req_cursor: 0,
             study_course_cursor: 0,
+            study_detail_scroll: 0,
         }
     }
 
@@ -799,6 +805,18 @@ impl AppState {
         list
     }
 
+    pub fn populated_semesters(&self) -> Vec<&SemesterRef> {
+        self.available_semesters
+            .iter()
+            .filter(|s| {
+                !self
+                    .semester_history
+                    .iter()
+                    .any(|h| h.semester_id == s.id && h.courses.is_empty())
+            })
+            .collect()
+    }
+
     pub fn filtered_semester_options(&self) -> Vec<SemesterOption> {
         let q_raw = self.semester_selector.query.trim();
         let q = crate::study::classifier::normalize_polish(q_raw);
@@ -812,22 +830,33 @@ impl AppState {
             .profile
             .as_ref()
             .and_then(|p| p.current_semester.clone());
+        let cur_sem_norm = cur_sem
+            .as_deref()
+            .map(crate::study::classifier::normalize_polish);
         let cur_matches = q.is_empty()
             || "current".contains(&q)
             || "biezacy".contains(&q)
             || "aktualny".contains(&q)
-            || cur_sem
+            || cur_sem_norm
                 .as_deref()
-                .map(|s| crate::study::classifier::normalize_polish(s).contains(&q))
+                .map(|s| s.contains(&q))
                 .unwrap_or(false);
         if cur_matches {
             out.push(SemesterOption::CurrentSemester(cur_sem));
         }
 
         let mut listed_ids = HashSet::new();
-        for s in &self.available_semesters {
+        for s in self.populated_semesters() {
             let id_str = s.id.to_string();
             let name_norm = crate::study::classifier::normalize_polish(&s.name);
+            let is_cur_dup = cur_sem_norm
+                .as_deref()
+                .map(|c| c == name_norm)
+                .unwrap_or(false);
+            if is_cur_dup && (q.is_empty() || !id_str.contains(&q)) {
+                listed_ids.insert(s.id);
+                continue;
+            }
             if q.is_empty() || name_norm.contains(&q) || id_str.contains(&q) {
                 let hist = self.semester_history.iter().find(|h| h.semester_id == s.id);
                 let cached_ects = hist.and_then(|h| {
@@ -878,7 +907,8 @@ impl AppState {
     }
 
     pub fn cycle_timetable_semester(&mut self, forward: bool) -> Vec<SideEffect> {
-        if self.available_semesters.is_empty() {
+        let populated: Vec<SemesterRef> = self.populated_semesters().into_iter().cloned().collect();
+        if populated.is_empty() {
             if matches!(self.timetable_source, TimetableSource::Prototype) {
                 self.timetable_prototype_mode = false;
                 self.timetable_cursor = 0;
@@ -890,11 +920,10 @@ impl AppState {
             return Vec::new();
         }
 
-        let total = 1 + self.available_semesters.len();
+        let total = 1 + populated.len();
         let current_idx = match &self.timetable_source {
             TimetableSource::Prototype => 0,
-            TimetableSource::Semester { id: Some(id), .. } => self
-                .available_semesters
+            TimetableSource::Semester { id: Some(id), .. } => populated
                 .iter()
                 .position(|s| s.id == *id)
                 .map(|p| p + 1)
@@ -912,7 +941,7 @@ impl AppState {
             self.timetable_source = TimetableSource::Prototype;
             Vec::new()
         } else {
-            let sem = self.available_semesters[next_idx - 1].clone();
+            let sem = populated[next_idx - 1].clone();
             self.timetable_prototype_mode = false;
             self.timetable_source = TimetableSource::Semester {
                 id: Some(sem.id),
@@ -1209,6 +1238,20 @@ impl AppState {
                             effects.push(SideEffect::FetchGroupRoster(gid));
                         }
                     }
+                    Tab::StudyPlan => {
+                        let has_item = match self.study_focus {
+                            StudyPlanFocus::Requirements => {
+                                self.study_req_cursor < self.study_evaluation.requirements.len()
+                            }
+                            StudyPlanFocus::Courses => {
+                                self.study_course_cursor < self.study_evaluation.courses.len()
+                            }
+                        };
+                        if has_item {
+                            self.study_detail_scroll = 0;
+                            self.mode = Mode::StudyDetail;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1435,7 +1478,7 @@ impl AppState {
                     self.set_toast(self.i18n.t_owned("study.sync_started"), false);
                     effects.push(SideEffect::SyncStudyHistory {
                         all_semesters: false,
-                        force: false,
+                        force: true,
                     });
                 }
             }
@@ -1552,37 +1595,82 @@ impl AppState {
     }
 
     pub fn update_command_suggestions(&mut self) {
-        let all = [
-            "arm",
-            "check",
-            "credit add ",
-            "disarm",
-            "enroll ",
-            "export csv ",
-            "export ics ",
-            "help",
-            "lang en",
-            "lang pl",
-            "login",
-            "plan ",
-            "priority ",
-            "quit",
-            "refresh",
-            "reload",
-            "scope ",
-            "semester ",
-            "stage ",
-            "sync",
-            "sync-history",
-            "theme ",
-            "unenroll ",
-        ];
         let prefix = self.command_input.trim_start();
-        self.command_suggestions = all
+        if let Some(arg) = prefix.strip_prefix("theme ") {
+            let arg_l = arg.trim_start().to_ascii_lowercase();
+            let presets = Theme::available_presets();
+            let mut matches: Vec<String> = presets
+                .iter()
+                .filter(|p| p.to_ascii_lowercase().starts_with(&arg_l))
+                .map(|p| format!("theme {p}"))
+                .collect();
+            if matches.is_empty() {
+                matches = presets
+                    .iter()
+                    .filter(|p| p.to_ascii_lowercase().contains(&arg_l))
+                    .map(|p| format!("theme {p}"))
+                    .collect();
+            }
+            self.command_suggestions = matches;
+        } else if let Some(arg) = prefix.strip_prefix("lang ") {
+            let arg_l = arg.trim_start().to_ascii_lowercase();
+            self.command_suggestions = ["en", "pl"]
+                .iter()
+                .filter(|l| l.starts_with(&arg_l))
+                .map(|l| format!("lang {l}"))
+                .collect();
+        } else if let Some(arg) = prefix.strip_prefix("plan ") {
+            let arg_l = arg.trim_start().to_ascii_lowercase();
+            self.command_suggestions = [
+                "auto",
+                "inf-inz-2024",
+                "inf-lic-2022",
+                "inf-inz-2019",
+                "inf-lic-2019",
+                "inf-mgr-2024",
+            ]
             .iter()
-            .filter(|cmd| cmd.starts_with(prefix))
-            .map(|s| (*s).to_string())
+            .filter(|p| p.starts_with(&arg_l))
+            .map(|p| format!("plan {p}"))
             .collect();
+        } else if let Some(arg) = prefix.strip_prefix("scope ") {
+            let arg_l = arg.trim_start().to_ascii_lowercase();
+            self.command_suggestions = ["completed", "enrolled", "planned"]
+                .iter()
+                .filter(|s| s.starts_with(&arg_l))
+                .map(|s| format!("scope {s}"))
+                .collect();
+        } else {
+            let all = [
+                "arm",
+                "check",
+                "credit add ",
+                "disarm",
+                "enroll ",
+                "export csv ",
+                "export ics ",
+                "help",
+                "lang ",
+                "login",
+                "plan ",
+                "priority ",
+                "quit",
+                "refresh",
+                "reload",
+                "scope ",
+                "semester ",
+                "stage ",
+                "sync",
+                "sync-history",
+                "theme ",
+                "unenroll ",
+            ];
+            self.command_suggestions = all
+                .iter()
+                .filter(|cmd| cmd.starts_with(prefix))
+                .map(|s| (*s).to_string())
+                .collect();
+        }
         self.command_sugg_idx = 0;
     }
 
@@ -1669,7 +1757,7 @@ impl AppState {
                 self.set_toast(self.i18n.t_owned("study.sync_started"), false);
                 vec![SideEffect::SyncStudyHistory {
                     all_semesters: false,
-                    force: false,
+                    force: true,
                 }]
             }
             "plan" => {
@@ -1802,25 +1890,39 @@ impl AppState {
             }
             "theme" => {
                 if let Some(name) = parts.next() {
-                    self.config.ui.theme = name.to_string();
-                    self.theme = self.config.build_theme();
-                    self.set_toast(format!("Theme: {}", self.theme.name), false);
+                    if let Some(canonical) = Theme::find_preset(name) {
+                        self.config.ui.theme = canonical.to_string();
+                        self.theme = self.config.build_theme();
+                        self.set_toast(format!("Theme: {}", self.theme.name), false);
+                        vec![SideEffect::SaveTheme(canonical.to_string())]
+                    } else {
+                        self.set_toast(
+                            format!(
+                                "Unknown theme '{name}'. Themes: {}",
+                                Theme::available_presets().join(", ")
+                            ),
+                            true,
+                        );
+                        Vec::new()
+                    }
                 } else {
                     self.set_toast(
                         format!("Themes: {}", Theme::available_presets().join(", ")),
                         false,
                     );
+                    Vec::new()
                 }
-                Vec::new()
             }
             "lang" => {
                 if let Some(l) = parts.next().and_then(Locale::parse) {
                     self.i18n.set_locale(l);
+                    self.config.general.language = l.as_code().to_string();
                     self.set_toast(format!("Language: {}", l.as_code()), false);
+                    vec![SideEffect::SaveLanguage(l)]
                 } else {
                     self.set_toast("Usage: :lang <en|pl>", true);
+                    Vec::new()
                 }
-                Vec::new()
             }
             "tab" => {
                 if let Some(n) = parts.next().and_then(|s| s.parse::<usize>().ok()) {

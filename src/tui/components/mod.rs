@@ -5,7 +5,11 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::config::keymap::format_sequence;
-use crate::tui::app::{AppState, Mode, SemesterOption, Tab, TimetableSource};
+use crate::study::{
+    available_courses_for_requirement, RequirementGroup, RequirementStatus, RequirementUnit,
+    StudyCourseItem,
+};
+use crate::tui::app::{AppState, Mode, SemesterOption, StudyPlanFocus, Tab, TimetableSource};
 
 pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
@@ -202,7 +206,7 @@ pub fn render_footer(state: &AppState, frame: &mut Frame, area: Rect) {
                     state
                         .command_suggestions
                         .iter()
-                        .take(4)
+                        .take(6)
                         .cloned()
                         .collect::<Vec<_>>()
                         .join(" | ")
@@ -728,4 +732,427 @@ pub fn render_semester_select_modal(state: &AppState, frame: &mut Frame) {
         Style::default().fg(state.theme.muted),
     ));
     frame.render_widget(hints, chunks[2]);
+}
+
+pub fn render_study_detail_modal(state: &AppState, frame: &mut Frame) {
+    let area = centered_rect(76, 76, frame.area());
+    frame.render_widget(Clear, area);
+
+    let title_key = match state.study_focus {
+        StudyPlanFocus::Requirements => "study.detail_req_title",
+        StudyPlanFocus::Courses => "study.detail_course_title",
+    };
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(state.theme.border_focused))
+        .title(format!(" {} ", state.i18n.t(title_key)))
+        .style(Style::default().bg(state.theme.panel_bg).fg(state.theme.fg));
+
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .split(inner);
+
+    let eval = &state.study_evaluation;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    match state.study_focus {
+        StudyPlanFocus::Requirements => {
+            if let Some(req) = eval.requirements.get(state.study_req_cursor) {
+                let (st_text, st_color) = match req.status {
+                    RequirementStatus::Met => {
+                        (state.i18n.t("study.status_met"), state.theme.success)
+                    }
+                    RequirementStatus::MetWithPlanned => {
+                        (state.i18n.t("study.status_planned"), state.theme.enqueued)
+                    }
+                    RequirementStatus::Unmet => {
+                        (state.i18n.t("study.status_unmet"), state.theme.error)
+                    }
+                    RequirementStatus::ExternalPending => {
+                        (state.i18n.t("study.status_external"), state.theme.muted)
+                    }
+                };
+
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("[{st_text}] "),
+                        Style::default().fg(st_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        state.i18n.t(&req.label_key).to_string(),
+                        Style::default()
+                            .fg(state.theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+
+                let unit_label = match req.unit {
+                    RequirementUnit::Ects => state.i18n.t("common.ects"),
+                    RequirementUnit::Courses | RequirementUnit::Bool => "",
+                };
+                let progress = if req.planned_value != req.current_value {
+                    format!(
+                        "{} (planned {}) / {} {}",
+                        req.current_value, req.planned_value, req.target_value, unit_label
+                    )
+                } else {
+                    format!(
+                        "{} / {} {}",
+                        req.current_value, req.target_value, unit_label
+                    )
+                };
+                lines.push(Line::styled(
+                    format!(
+                        "{}: {}",
+                        state.i18n.t("study.col_progress"),
+                        progress.trim()
+                    ),
+                    Style::default().fg(state.theme.fg),
+                ));
+
+                if let Some(note) = &req.note {
+                    lines.push(Line::styled(
+                        note.clone(),
+                        Style::default().fg(state.theme.muted),
+                    ));
+                }
+
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    state.i18n.tf(
+                        "study.detail_matched_courses",
+                        &[("count", &req.matched_courses.len().to_string())],
+                    ),
+                    Style::default()
+                        .fg(state.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+
+                if req.matched_courses.is_empty() {
+                    let msg_key = if req.status == RequirementStatus::ExternalPending {
+                        "study.detail_external_hint"
+                    } else {
+                        "study.detail_none_matched"
+                    };
+                    lines.push(Line::styled(
+                        format!("  {}", state.i18n.t(msg_key)),
+                        Style::default().fg(state.theme.muted),
+                    ));
+                } else {
+                    for name in &req.matched_courses {
+                        let matched_item: Option<&StudyCourseItem> = eval
+                            .courses
+                            .iter()
+                            .filter(|c| c.name == *name)
+                            .find(|c| !c.excluded && !c.deduplicated_duplicate)
+                            .or_else(|| eval.courses.iter().find(|c| c.name == *name));
+                        if let Some(item) = matched_item {
+                            let ects = if item.ects_known {
+                                format!("{} ECTS", item.ects)
+                            } else {
+                                "? ECTS".to_string()
+                            };
+                            let mut tags: Vec<&str> =
+                                item.thematic_tags.iter().map(|t| t.code()).collect();
+                            for st in &item.specialty_tags {
+                                tags.push(st.code());
+                            }
+                            if item.is_team_work {
+                                tags.push("PZ");
+                            }
+                            if item.is_english {
+                                tags.push("EN");
+                            }
+                            let tags_suffix = if tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", tags.join(", "))
+                            };
+                            let sem_suffix = item
+                                .semester
+                                .as_deref()
+                                .map(|s| format!(" · {s}"))
+                                .unwrap_or_default();
+                            lines.push(Line::from(vec![
+                                Span::styled("  • ", Style::default().fg(state.theme.accent)),
+                                Span::styled(
+                                    item.name.clone(),
+                                    Style::default()
+                                        .fg(state.theme.fg)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    format!(
+                                        " ({}, {}, {}{}{})",
+                                        item.category.short_code(),
+                                        ects,
+                                        item.source.short_label(),
+                                        sem_suffix,
+                                        tags_suffix
+                                    ),
+                                    Style::default().fg(state.theme.muted),
+                                ),
+                            ]));
+                        } else {
+                            lines.push(Line::from(vec![
+                                Span::styled("  • ", Style::default().fg(state.theme.accent)),
+                                Span::raw(name.clone()),
+                            ]));
+                        }
+                    }
+                }
+
+                let available = available_courses_for_requirement(
+                    req,
+                    eval,
+                    &state.courses,
+                    &state.filters,
+                    &state.course_details_by_slug,
+                );
+                if req.group != RequirementGroup::External || !available.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::styled(
+                        state.i18n.tf(
+                            "study.detail_available_courses",
+                            &[("count", &available.len().to_string())],
+                        ),
+                        Style::default()
+                            .fg(state.theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    if available.is_empty() {
+                        lines.push(Line::styled(
+                            format!("  {}", state.i18n.t("study.detail_none_available")),
+                            Style::default().fg(state.theme.muted),
+                        ));
+                    } else {
+                        for cand in &available {
+                            let mut meta_parts = vec![cand.category.short_code().to_string()];
+                            if let Some(e) = cand.ects {
+                                meta_parts.push(format!("{e} ECTS"));
+                            }
+                            let mut tags: Vec<&str> =
+                                cand.thematic_tags.iter().map(|t| t.code()).collect();
+                            for st in &cand.specialty_tags {
+                                tags.push(st.code());
+                            }
+                            if cand.is_team_work {
+                                tags.push("PZ");
+                            }
+                            if cand.is_english {
+                                tags.push("EN");
+                            }
+                            let tags_suffix = if tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", tags.join(", "))
+                            };
+                            let plus_color = if cand.covers_unmet_tag {
+                                state.theme.enqueued
+                            } else {
+                                state.theme.success
+                            };
+                            let mut row_spans = vec![
+                                Span::styled("  + ", Style::default().fg(plus_color)),
+                                Span::styled(
+                                    cand.name.clone(),
+                                    Style::default().fg(state.theme.fg),
+                                ),
+                                Span::styled(
+                                    format!(" ({})", meta_parts.join(", ")),
+                                    Style::default().fg(state.theme.muted),
+                                ),
+                            ];
+                            if !tags_suffix.is_empty() {
+                                let tag_color = if cand.covers_unmet_tag {
+                                    state.theme.enrolled
+                                } else {
+                                    state.theme.muted
+                                };
+                                row_spans.push(Span::styled(
+                                    tags_suffix,
+                                    Style::default().fg(tag_color),
+                                ));
+                            }
+                            lines.push(Line::from(row_spans));
+                        }
+                    }
+                }
+            }
+        }
+        StudyPlanFocus::Courses => {
+            if let Some(course) = eval.courses.get(state.study_course_cursor) {
+                lines.push(Line::styled(
+                    course.name.clone(),
+                    Style::default()
+                        .fg(state.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::styled(
+                    format!("slug: {}", course.slug),
+                    Style::default().fg(state.theme.muted),
+                ));
+
+                let status_label = if course.excluded {
+                    state.i18n.t("study.detail_status_excluded")
+                } else if course.deduplicated_duplicate {
+                    state.i18n.t("study.detail_status_duplicate")
+                } else {
+                    state.i18n.t("study.detail_status_active")
+                };
+                let ects = if course.ects_known {
+                    format!("{} ECTS", course.ects)
+                } else {
+                    "? ECTS".to_string()
+                };
+                let sem = course.semester.as_deref().unwrap_or("-");
+                lines.push(Line::styled(
+                    format!(
+                        "{status_label} · {} · {} · {} · {sem}",
+                        course.source.short_label(),
+                        course.category.short_code(),
+                        ects,
+                    ),
+                    Style::default().fg(state.theme.fg),
+                ));
+
+                if course.needs_dean_consent {
+                    lines.push(Line::styled(
+                        format!(
+                            "{} {}",
+                            state.icons.warning,
+                            state.i18n.t("study.detail_dean_consent")
+                        ),
+                        Style::default().fg(state.theme.warning),
+                    ));
+                }
+
+                let mut tag_lines: Vec<String> = course
+                    .thematic_tags
+                    .iter()
+                    .map(|t| format!("{} — {}", t.code(), t.label_pl()))
+                    .collect();
+                for st in &course.specialty_tags {
+                    tag_lines.push(format!("{} — {}", st.code(), st.label_pl()));
+                }
+                if course.is_team_work {
+                    tag_lines.push("PZ — Praca zespołowa".to_string());
+                }
+                if course.is_english {
+                    tag_lines.push("EN".to_string());
+                }
+                if !tag_lines.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::styled(
+                        format!(
+                            "{}: {}",
+                            state.i18n.t("study.col_tags"),
+                            tag_lines.join(" | ")
+                        ),
+                        Style::default().fg(state.theme.enrolled),
+                    ));
+                }
+
+                let matched_reqs: Vec<_> = eval
+                    .requirements
+                    .iter()
+                    .filter(|r| r.matched_courses.iter().any(|n| n == &course.name))
+                    .collect();
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    state.i18n.tf(
+                        "study.detail_satisfies",
+                        &[("count", &matched_reqs.len().to_string())],
+                    ),
+                    Style::default()
+                        .fg(state.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                if matched_reqs.is_empty() {
+                    lines.push(Line::styled(
+                        format!("  {}", state.i18n.t("study.detail_none_matched")),
+                        Style::default().fg(state.theme.muted),
+                    ));
+                } else {
+                    for r in matched_reqs {
+                        let st_text = match r.status {
+                            RequirementStatus::Met => state.i18n.t("study.status_met"),
+                            RequirementStatus::MetWithPlanned => {
+                                state.i18n.t("study.status_planned")
+                            }
+                            RequirementStatus::Unmet => state.i18n.t("study.status_unmet"),
+                            RequirementStatus::ExternalPending => {
+                                state.i18n.t("study.status_external")
+                            }
+                        };
+                        lines.push(Line::styled(
+                            format!("  • [{st_text}] {}", state.i18n.t(&r.label_key)),
+                            Style::default().fg(state.theme.fg),
+                        ));
+                    }
+                }
+
+                if let Some(det) = state.course_details_by_slug.get(&course.slug) {
+                    let mut meta_lines: Vec<String> = Vec::new();
+                    if let Some(ct) = &det.course_type {
+                        meta_lines.push(format!("{}: {ct}", state.i18n.t("study.col_category")));
+                    }
+                    if let Some(lang) = &det.language {
+                        meta_lines.push(format!("{}: {lang}", state.i18n.t("courses.language")));
+                    }
+                    if let Some(owner) = &det.owner {
+                        meta_lines.push(format!("{}: {owner}", state.i18n.t("courses.owner")));
+                    }
+                    if let Some(hours) = &det.hours {
+                        meta_lines.push(format!("Hours: {hours}"));
+                    }
+                    if !det.tags.is_empty() {
+                        meta_lines.push(format!(
+                            "{}: {}",
+                            state.i18n.t("courses.tags"),
+                            det.tags.join(", ")
+                        ));
+                    }
+                    if !det.effects.is_empty() {
+                        meta_lines.push(format!(
+                            "{}: {}",
+                            state.i18n.t("courses.effects"),
+                            det.effects.join(", ")
+                        ));
+                    }
+                    if !meta_lines.is_empty() {
+                        lines.push(Line::raw(""));
+                        lines.push(Line::styled(
+                            state.i18n.t("study.detail_zapisy_meta").to_string(),
+                            Style::default()
+                                .fg(state.theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        for ml in meta_lines {
+                            lines.push(Line::styled(
+                                format!("  {ml}"),
+                                Style::default().fg(state.theme.muted),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let body = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((state.study_detail_scroll, 0));
+    frame.render_widget(body, chunks[0]);
+
+    let hints = Paragraph::new(Line::styled(
+        state.i18n.t("study.detail_hints"),
+        Style::default().fg(state.theme.muted),
+    ));
+    frame.render_widget(hints, chunks[1]);
 }

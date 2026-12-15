@@ -42,6 +42,7 @@ use crate::tui::app::{AppState, Mode, SideEffect, Tab, TimetableSource};
 use crate::tui::components::{
     render_add_credit_modal, render_filter_modal, render_footer, render_header, render_help_modal,
     render_login_modal, render_priority_modal, render_roster_modal, render_semester_select_modal,
+    render_study_detail_modal,
 };
 use crate::tui::input::handle_key_event;
 use crate::tui::views::{
@@ -86,6 +87,7 @@ pub fn draw(state: &mut AppState, frame: &mut ratatui::Frame) {
         Mode::Login => render_login_modal(state, frame),
         Mode::AddCredit => render_add_credit_modal(state, frame),
         Mode::SemesterSelect => render_semester_select_modal(state, frame),
+        Mode::StudyDetail => render_study_detail_modal(state, frame),
         _ => {}
     }
 }
@@ -212,6 +214,20 @@ async fn run_tui_loop(
     if let Ok(Some(s)) = rt.db.get_kv("study_scope") {
         if let Some(sc) = EvaluationScope::parse(&s) {
             state.study_scope = sc;
+        }
+    }
+    if !rt.paths.config_file.exists() {
+        if let Ok(Some(theme_name)) = rt.db.get_kv("ui_theme") {
+            if let Some(canonical) = crate::config::theme::Theme::find_preset(&theme_name) {
+                state.config.ui.theme = canonical.to_string();
+                state.theme = state.config.build_theme();
+            }
+        }
+        if let Ok(Some(lang)) = rt.db.get_kv("ui_language") {
+            if let Some(l) = crate::i18n::Locale::parse(&lang) {
+                state.config.general.language = l.as_code().to_string();
+                state.i18n.set_locale(l);
+            }
         }
     }
     state.queue_armed = rt.queue.is_armed();
@@ -365,16 +381,36 @@ fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) -> Vec
                     })
                     .map(|s| s.id)
                     .unwrap_or(0);
-                state.available_semesters = merge_known_semesters(&rt.db, &tt.semesters);
+                let has_entries = !tt.courses.is_empty() || !tt.groups.is_empty();
                 let rec = SemesterHistoryRecord {
                     semester_id: matched_id,
-                    semester_name: sem_name,
+                    semester_name: sem_name.clone(),
                     total_ects: tt.total_ects,
                     courses: tt.courses,
                 };
                 let _ = rt.db.save_semester_history(&rec);
                 if let Ok(hist) = rt.db.load_semester_history() {
                     state.semester_history = hist;
+                }
+                if matched_id > 0 && has_entries {
+                    state.available_semesters = merge_known_semesters(
+                        &rt.db,
+                        &[crate::api::models::SemesterRef {
+                            id: matched_id,
+                            name: sem_name,
+                        }],
+                    );
+                } else {
+                    state.available_semesters = load_known_semesters(&rt.db);
+                }
+                let has_unchecked_visible = tt.semesters.iter().any(|s| {
+                    s.id > 0 && !state.semester_history.iter().any(|h| h.semester_id == s.id)
+                });
+                if has_unchecked_visible {
+                    followups.push(SideEffect::SyncStudyHistory {
+                        all_semesters: false,
+                        force: false,
+                    });
                 }
             }
             if let Some(notifs) = notifications {
@@ -540,14 +576,9 @@ fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) -> Vec
                         .map(|s| s.id)
                 });
 
-                let mut incoming_sems = page.semesters.clone();
+                let mut incoming_sems = Vec::new();
                 if let Some(id) = resolved_id {
-                    if !incoming_sems.iter().any(|s| s.id == id) {
-                        incoming_sems.push(crate::api::models::SemesterRef {
-                            id,
-                            name: sem_name.clone(),
-                        });
-                    }
+                    let has_entries = !page.courses.is_empty() || !page.groups.is_empty();
                     let rec = SemesterHistoryRecord {
                         semester_id: id,
                         semester_name: sem_name.clone(),
@@ -557,6 +588,12 @@ fn handle_async_msg(state: &mut AppState, rt: &AppRuntime, msg: AsyncMsg) -> Vec
                     let _ = rt.db.save_semester_history(&rec);
                     if let Ok(hist) = rt.db.load_semester_history() {
                         state.semester_history = hist;
+                    }
+                    if has_entries {
+                        incoming_sems.push(crate::api::models::SemesterRef {
+                            id,
+                            name: sem_name.clone(),
+                        });
                     }
                 }
                 state.available_semesters = merge_known_semesters(&rt.db, &incoming_sems);
@@ -997,6 +1034,8 @@ fn spawn_side_effect(
                 state.theme = new_cfg.build_theme();
                 state.keymap = new_cfg.build_keymap();
                 state.icons = crate::config::theme::IconSet::from_mode(new_cfg.ui.icons);
+                let locale = crate::i18n::Locale::from_str_or_env(&new_cfg.general.language, None);
+                state.i18n.set_locale(locale);
                 state.config = new_cfg;
                 state.i18n.reload_overrides();
                 state.recompute_study_evaluation();
@@ -1089,6 +1128,24 @@ fn spawn_side_effect(
                     let _ = tx.send(AsyncMsg::DetailsBatchLoaded(loaded));
                 }
             });
+        }
+        SideEffect::SaveTheme(theme_name) => {
+            let mut cfg =
+                Config::load_or_default(&rt.paths).unwrap_or_else(|_| state.config.clone());
+            cfg.ui.theme = theme_name.clone();
+            if let Err(err) = cfg.save(&rt.paths) {
+                state.set_toast(err.to_string(), true);
+            }
+            let _ = rt.db.set_kv("ui_theme", &theme_name);
+        }
+        SideEffect::SaveLanguage(locale) => {
+            let mut cfg =
+                Config::load_or_default(&rt.paths).unwrap_or_else(|_| state.config.clone());
+            cfg.general.language = locale.as_code().to_string();
+            if let Err(err) = cfg.save(&rt.paths) {
+                state.set_toast(err.to_string(), true);
+            }
+            let _ = rt.db.set_kv("ui_language", locale.as_code());
         }
     }
 }
